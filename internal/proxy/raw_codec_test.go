@@ -195,6 +195,15 @@ func TestRawBytesCodecAndInvokeUnary(t *testing.T) {
 	if status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("expected PermissionDenied for non-node method, got %v", err)
 	}
+
+	_, err = eng.InvokeUnary(context.Background(), &internalv1.InvokeNodeUnaryRequest{
+		NodeUuid:        nodeUUID,
+		FullMethod:      "/tenon.node.v1.FutureService/NewMethod",
+		RequestProtobuf: rawReq,
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("unregistered future RPC should be rejected by the gateway, got %v", err)
+	}
 }
 
 func TestBackpressureLimit(t *testing.T) {

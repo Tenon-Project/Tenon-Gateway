@@ -93,6 +93,11 @@ type nodeLimiter struct {
 	sem chan struct{}
 }
 
+const (
+	defaultNodeRPCTimeout = 30 * time.Second
+	maxNodeRPCTimeout     = 10 * time.Minute
+)
+
 // NewEngine creates a new zero-deserialization passthrough Engine.
 func NewEngine(lookup SessionLookup, maxInflightPerNode int) *Engine {
 	if maxInflightPerNode <= 0 {
@@ -149,8 +154,8 @@ func (e *Engine) InvokeUnary(ctx context.Context, req *internalv1.InvokeNodeUnar
 	if nodeUUID == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_uuid is required")
 	}
-	policy, ok := contract.LookupMethodPolicy(req.FullMethod)
-	if !ok || !strings.HasPrefix(policy.Service, "tenon.node.v1.") {
+	policy, allowed := contract.LookupActiveMethodPolicy(req.FullMethod)
+	if !allowed || !strings.HasPrefix(policy.Service, "tenon.node.v1.") {
 		return nil, status.Errorf(codes.PermissionDenied, "method %q is not an allowed node RPC", req.FullMethod)
 	}
 	if policy.ClientStreaming || policy.ServerStreaming {
@@ -170,16 +175,10 @@ func (e *Engine) InvokeUnary(ctx context.Context, req *internalv1.InvokeNodeUnar
 
 	e.totalReverseRPCs.Add(1)
 
-	timeoutMs := req.TimeoutMs
-	if timeoutMs == 0 {
-		timeoutMs = policy.DefaultTimeoutMs
-	}
 	callCtx := ctx
 	var cancel context.CancelFunc
-	if timeoutMs > 0 {
-		callCtx, cancel = context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
-		defer cancel()
-	}
+	callCtx, cancel = context.WithTimeout(ctx, resolveRPCTimeout(req.TimeoutMs, policy.DefaultTimeoutMs))
+	defer cancel()
 
 	callCtx = buildOutgoingMetadataContext(callCtx, req.ActorUserId, req.TraceId, req.ForwardMetadata)
 
@@ -218,8 +217,8 @@ func (e *Engine) InvokeServerStream(req *internalv1.InvokeNodeServerStreamReques
 	if nodeUUID == "" {
 		return status.Error(codes.InvalidArgument, "node_uuid is required")
 	}
-	policy, ok := contract.LookupMethodPolicy(req.FullMethod)
-	if !ok || !strings.HasPrefix(policy.Service, "tenon.node.v1.") {
+	policy, allowed := contract.LookupActiveMethodPolicy(req.FullMethod)
+	if !allowed || !strings.HasPrefix(policy.Service, "tenon.node.v1.") {
 		return status.Errorf(codes.PermissionDenied, "method %q is not an allowed node RPC", req.FullMethod)
 	}
 	if !policy.ServerStreaming || policy.ClientStreaming {
@@ -239,21 +238,14 @@ func (e *Engine) InvokeServerStream(req *internalv1.InvokeNodeServerStreamReques
 
 	e.totalReverseRPCs.Add(1)
 
-	timeoutMs := req.TimeoutMs
-	if timeoutMs == 0 {
-		timeoutMs = policy.DefaultTimeoutMs
-	}
 	callCtx := outStream.Context()
-	var cancel context.CancelFunc
-	if timeoutMs > 0 {
-		callCtx, cancel = context.WithTimeout(callCtx, time.Duration(timeoutMs)*time.Millisecond)
-		defer cancel()
-	}
+	callCtx, cancel := context.WithTimeout(callCtx, resolveRPCTimeout(req.TimeoutMs, policy.DefaultTimeoutMs))
+	defer cancel()
 
 	callCtx = buildOutgoingMetadataContext(callCtx, req.ActorUserId, req.TraceId, req.ForwardMetadata)
 
 	desc := &grpc.StreamDesc{
-		StreamName:    policy.Method,
+		StreamName:    methodName(req.FullMethod),
 		ServerStreams: true,
 	}
 	cs, err := cc.NewStream(callCtx, desc, req.FullMethod, grpc.ForceCodec(RawBytesCodec{}))
@@ -310,6 +302,28 @@ func (e *Engine) InvokeServerStream(req *internalv1.InvokeNodeServerStreamReques
 			return err
 		}
 	}
+}
+
+func resolveRPCTimeout(timeoutMs, defaultTimeoutMs uint32) time.Duration {
+	if timeoutMs == 0 {
+		timeoutMs = defaultTimeoutMs
+		if timeoutMs == 0 {
+			return defaultNodeRPCTimeout
+		}
+	}
+	timeout := time.Duration(timeoutMs) * time.Millisecond
+	if timeout > maxNodeRPCTimeout {
+		return maxNodeRPCTimeout
+	}
+	return timeout
+}
+
+func methodName(fullMethod string) string {
+	separator := strings.LastIndexByte(fullMethod, '/')
+	if separator < 0 || separator == len(fullMethod)-1 {
+		return ""
+	}
+	return fullMethod[separator+1:]
 }
 
 func buildOutgoingMetadataContext(ctx context.Context, actorUserID, traceID string, forward map[string]string) context.Context {

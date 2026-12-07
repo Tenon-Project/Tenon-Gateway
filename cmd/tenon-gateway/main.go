@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"tenon/gateway/internal/config"
+	"tenon/gateway/internal/contract"
 	"tenon/gateway/internal/events"
 	"tenon/gateway/internal/internalrpc"
 	"tenon/gateway/internal/pki"
@@ -109,6 +111,7 @@ func main() {
 	go ingestor.Start(ctx)
 
 	proxyEng := proxy.NewEngine(tunnelMgr, cfg.NodeMaxInflight)
+	go syncNodeMethodPolicies(ctx, cfg.PanelInternalURL, cfg.InternalSecret)
 
 	tunnelGRPC := tunnel.NewGRPCServer(cfg.MaxRecvMsgSize)
 	gatewayv1.RegisterNodeLifecycleServiceServer(tunnelGRPC, tunnelMgr)
@@ -207,4 +210,29 @@ func main() {
 
 	wg.Wait()
 	slog.Info("tenon-gateway stopped cleanly")
+}
+
+func syncNodeMethodPolicies(ctx context.Context, panelURL, secret string) {
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	refresh := func() {
+		if err := contract.FetchNodeMethodPolicies(client, panelURL, secret); err != nil {
+			slog.Warn("node RPC policy refresh failed", "error", err)
+		}
+	}
+	refresh()
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			refresh()
+		}
+	}
 }
