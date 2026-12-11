@@ -2009,6 +2009,59 @@ func (x *DriftProbeResultEvent) GetTimestamp() float64 {
 	return 0
 }
 
+// plugin:<plugin_id>:<action> node-to-panel callbacks.
+type PluginNodeActionEvent struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Action        string                 `protobuf:"bytes,1,opt,name=action,proto3" json:"action,omitempty"`
+	PayloadJson   string                 `protobuf:"bytes,2,opt,name=payload_json,json=payloadJson,proto3" json:"payload_json,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PluginNodeActionEvent) Reset() {
+	*x = PluginNodeActionEvent{}
+	mi := &file_tenon_gateway_v1_async_events_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PluginNodeActionEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PluginNodeActionEvent) ProtoMessage() {}
+
+func (x *PluginNodeActionEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_tenon_gateway_v1_async_events_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PluginNodeActionEvent.ProtoReflect.Descriptor instead.
+func (*PluginNodeActionEvent) Descriptor() ([]byte, []int) {
+	return file_tenon_gateway_v1_async_events_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *PluginNodeActionEvent) GetAction() string {
+	if x != nil {
+		return x.Action
+	}
+	return ""
+}
+
+func (x *PluginNodeActionEvent) GetPayloadJson() string {
+	if x != nil {
+		return x.PayloadJson
+	}
+	return ""
+}
+
 type AsyncNodeEvent struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	NodeUuid    string                 `protobuf:"bytes,1,opt,name=node_uuid,json=nodeUuid,proto3" json:"node_uuid,omitempty"`
@@ -2034,6 +2087,7 @@ type AsyncNodeEvent struct {
 	//	*AsyncNodeEvent_RemoteDesktopStatus
 	//	*AsyncNodeEvent_PluginLifecycle
 	//	*AsyncNodeEvent_DriftProbeResult
+	//	*AsyncNodeEvent_PluginNodeAction
 	Event         isAsyncNodeEvent_Event `protobuf_oneof:"event"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -2041,7 +2095,7 @@ type AsyncNodeEvent struct {
 
 func (x *AsyncNodeEvent) Reset() {
 	*x = AsyncNodeEvent{}
-	mi := &file_tenon_gateway_v1_async_events_proto_msgTypes[24]
+	mi := &file_tenon_gateway_v1_async_events_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2053,7 +2107,7 @@ func (x *AsyncNodeEvent) String() string {
 func (*AsyncNodeEvent) ProtoMessage() {}
 
 func (x *AsyncNodeEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_tenon_gateway_v1_async_events_proto_msgTypes[24]
+	mi := &file_tenon_gateway_v1_async_events_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2066,7 +2120,7 @@ func (x *AsyncNodeEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AsyncNodeEvent.ProtoReflect.Descriptor instead.
 func (*AsyncNodeEvent) Descriptor() ([]byte, []int) {
-	return file_tenon_gateway_v1_async_events_proto_rawDescGZIP(), []int{24}
+	return file_tenon_gateway_v1_async_events_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *AsyncNodeEvent) GetNodeUuid() string {
@@ -2259,6 +2313,15 @@ func (x *AsyncNodeEvent) GetDriftProbeResult() *DriftProbeResultEvent {
 	return nil
 }
 
+func (x *AsyncNodeEvent) GetPluginNodeAction() *PluginNodeActionEvent {
+	if x != nil {
+		if x, ok := x.Event.(*AsyncNodeEvent_PluginNodeAction); ok {
+			return x.PluginNodeAction
+		}
+	}
+	return nil
+}
+
 type isAsyncNodeEvent_Event interface {
 	isAsyncNodeEvent_Event()
 }
@@ -2335,6 +2398,10 @@ type AsyncNodeEvent_DriftProbeResult struct {
 	DriftProbeResult *DriftProbeResultEvent `protobuf:"bytes,27,opt,name=drift_probe_result,json=driftProbeResult,proto3,oneof"`
 }
 
+type AsyncNodeEvent_PluginNodeAction struct {
+	PluginNodeAction *PluginNodeActionEvent `protobuf:"bytes,28,opt,name=plugin_node_action,json=pluginNodeAction,proto3,oneof"`
+}
+
 func (*AsyncNodeEvent_SystemMaintenanceProgress) isAsyncNodeEvent_Event() {}
 
 func (*AsyncNodeEvent_SystemMaintenanceResult) isAsyncNodeEvent_Event() {}
@@ -2370,6 +2437,8 @@ func (*AsyncNodeEvent_RemoteDesktopStatus) isAsyncNodeEvent_Event() {}
 func (*AsyncNodeEvent_PluginLifecycle) isAsyncNodeEvent_Event() {}
 
 func (*AsyncNodeEvent_DriftProbeResult) isAsyncNodeEvent_Event() {}
+
+func (*AsyncNodeEvent_PluginNodeAction) isAsyncNodeEvent_Event() {}
 
 var File_tenon_gateway_v1_async_events_proto protoreflect.FileDescriptor
 
@@ -2571,7 +2640,10 @@ const file_tenon_gateway_v1_async_events_proto_rawDesc = "" +
 	"\n" +
 	"request_id\x18\x02 \x01(\tR\trequestId\x12@\n" +
 	"\aresults\x18\x03 \x03(\v2&.tenon.gateway.v1.DriftProbeItemResultR\aresults\x12\x1c\n" +
-	"\ttimestamp\x18\x04 \x01(\x01R\ttimestamp\"\x82\x0e\n" +
+	"\ttimestamp\x18\x04 \x01(\x01R\ttimestamp\"R\n" +
+	"\x15PluginNodeActionEvent\x12\x16\n" +
+	"\x06action\x18\x01 \x01(\tR\x06action\x12!\n" +
+	"\fpayload_json\x18\x02 \x01(\tR\vpayloadJson\"\xdb\x0e\n" +
 	"\x0eAsyncNodeEvent\x12\x1b\n" +
 	"\tnode_uuid\x18\x01 \x01(\tR\bnodeUuid\x12\x19\n" +
 	"\bevent_id\x18\x02 \x01(\tR\aeventId\x12!\n" +
@@ -2594,7 +2666,8 @@ const file_tenon_gateway_v1_async_events_proto_rawDesc = "" +
 	"\x17system_operation_result\x18\x18 \x01(\v2,.tenon.gateway.v1.SystemOperationResultEventH\x00R\x15systemOperationResult\x12`\n" +
 	"\x15remote_desktop_status\x18\x19 \x01(\v2*.tenon.gateway.v1.RemoteDesktopStatusEventH\x00R\x13remoteDesktopStatus\x12S\n" +
 	"\x10plugin_lifecycle\x18\x1a \x01(\v2&.tenon.gateway.v1.PluginLifecycleEventH\x00R\x0fpluginLifecycle\x12W\n" +
-	"\x12drift_probe_result\x18\x1b \x01(\v2'.tenon.gateway.v1.DriftProbeResultEventH\x00R\x10driftProbeResultB\a\n" +
+	"\x12drift_probe_result\x18\x1b \x01(\v2'.tenon.gateway.v1.DriftProbeResultEventH\x00R\x10driftProbeResult\x12W\n" +
+	"\x12plugin_node_action\x18\x1c \x01(\v2'.tenon.gateway.v1.PluginNodeActionEventH\x00R\x10pluginNodeActionB\a\n" +
 	"\x05event2\x8a\x01\n" +
 	"\x15NodeAsyncEventService\x12q\n" +
 	"\vReportEvent\x12 .tenon.gateway.v1.AsyncNodeEvent\x1a\x14.tenon.common.v1.Ack\"*\xca\xf3\x18&\b\x01\x12\rinternal.node \x90N*\x10node.async_eventB9Z7tenon/gateway/pkg/tenonproto/tenon/gateway/v1;gatewayv1b\x06proto3"
@@ -2611,7 +2684,7 @@ func file_tenon_gateway_v1_async_events_proto_rawDescGZIP() []byte {
 	return file_tenon_gateway_v1_async_events_proto_rawDescData
 }
 
-var file_tenon_gateway_v1_async_events_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
+var file_tenon_gateway_v1_async_events_proto_msgTypes = make([]protoimpl.MessageInfo, 26)
 var file_tenon_gateway_v1_async_events_proto_goTypes = []any{
 	(*MaintenanceBlocker)(nil),             // 0: tenon.gateway.v1.MaintenanceBlocker
 	(*MaintenancePreflight)(nil),           // 1: tenon.gateway.v1.MaintenancePreflight
@@ -2637,15 +2710,16 @@ var file_tenon_gateway_v1_async_events_proto_goTypes = []any{
 	(*PluginLifecycleEvent)(nil),           // 21: tenon.gateway.v1.PluginLifecycleEvent
 	(*DriftProbeItemResult)(nil),           // 22: tenon.gateway.v1.DriftProbeItemResult
 	(*DriftProbeResultEvent)(nil),          // 23: tenon.gateway.v1.DriftProbeResultEvent
-	(*AsyncNodeEvent)(nil),                 // 24: tenon.gateway.v1.AsyncNodeEvent
-	(*v1.SystemProfile)(nil),               // 25: tenon.common.v1.SystemProfile
-	(*v1.Ack)(nil),                         // 26: tenon.common.v1.Ack
+	(*PluginNodeActionEvent)(nil),          // 24: tenon.gateway.v1.PluginNodeActionEvent
+	(*AsyncNodeEvent)(nil),                 // 25: tenon.gateway.v1.AsyncNodeEvent
+	(*v1.SystemProfile)(nil),               // 26: tenon.common.v1.SystemProfile
+	(*v1.Ack)(nil),                         // 27: tenon.common.v1.Ack
 }
 var file_tenon_gateway_v1_async_events_proto_depIdxs = []int32{
 	0,  // 0: tenon.gateway.v1.MaintenancePreflight.blockers:type_name -> tenon.gateway.v1.MaintenanceBlocker
 	2,  // 1: tenon.gateway.v1.MaintenanceStructuredResult.updates:type_name -> tenon.gateway.v1.MaintenanceUpdateItem
 	3,  // 2: tenon.gateway.v1.MaintenanceStructuredResult.packages:type_name -> tenon.gateway.v1.MaintenancePackageItem
-	25, // 3: tenon.gateway.v1.SystemMaintenanceProgressEvent.profile:type_name -> tenon.common.v1.SystemProfile
+	26, // 3: tenon.gateway.v1.SystemMaintenanceProgressEvent.profile:type_name -> tenon.common.v1.SystemProfile
 	1,  // 4: tenon.gateway.v1.SystemMaintenanceProgressEvent.preflight:type_name -> tenon.gateway.v1.MaintenancePreflight
 	1,  // 5: tenon.gateway.v1.SystemMaintenanceResultEvent.preflight:type_name -> tenon.gateway.v1.MaintenancePreflight
 	4,  // 6: tenon.gateway.v1.SystemMaintenanceResultEvent.result:type_name -> tenon.gateway.v1.MaintenanceStructuredResult
@@ -2668,13 +2742,14 @@ var file_tenon_gateway_v1_async_events_proto_depIdxs = []int32{
 	20, // 23: tenon.gateway.v1.AsyncNodeEvent.remote_desktop_status:type_name -> tenon.gateway.v1.RemoteDesktopStatusEvent
 	21, // 24: tenon.gateway.v1.AsyncNodeEvent.plugin_lifecycle:type_name -> tenon.gateway.v1.PluginLifecycleEvent
 	23, // 25: tenon.gateway.v1.AsyncNodeEvent.drift_probe_result:type_name -> tenon.gateway.v1.DriftProbeResultEvent
-	24, // 26: tenon.gateway.v1.NodeAsyncEventService.ReportEvent:input_type -> tenon.gateway.v1.AsyncNodeEvent
-	26, // 27: tenon.gateway.v1.NodeAsyncEventService.ReportEvent:output_type -> tenon.common.v1.Ack
-	27, // [27:28] is the sub-list for method output_type
-	26, // [26:27] is the sub-list for method input_type
-	26, // [26:26] is the sub-list for extension type_name
-	26, // [26:26] is the sub-list for extension extendee
-	0,  // [0:26] is the sub-list for field type_name
+	24, // 26: tenon.gateway.v1.AsyncNodeEvent.plugin_node_action:type_name -> tenon.gateway.v1.PluginNodeActionEvent
+	25, // 27: tenon.gateway.v1.NodeAsyncEventService.ReportEvent:input_type -> tenon.gateway.v1.AsyncNodeEvent
+	27, // 28: tenon.gateway.v1.NodeAsyncEventService.ReportEvent:output_type -> tenon.common.v1.Ack
+	28, // [28:29] is the sub-list for method output_type
+	27, // [27:28] is the sub-list for method input_type
+	27, // [27:27] is the sub-list for extension type_name
+	27, // [27:27] is the sub-list for extension extendee
+	0,  // [0:27] is the sub-list for field type_name
 }
 
 func init() { file_tenon_gateway_v1_async_events_proto_init() }
@@ -2682,7 +2757,7 @@ func file_tenon_gateway_v1_async_events_proto_init() {
 	if File_tenon_gateway_v1_async_events_proto != nil {
 		return
 	}
-	file_tenon_gateway_v1_async_events_proto_msgTypes[24].OneofWrappers = []any{
+	file_tenon_gateway_v1_async_events_proto_msgTypes[25].OneofWrappers = []any{
 		(*AsyncNodeEvent_SystemMaintenanceProgress)(nil),
 		(*AsyncNodeEvent_SystemMaintenanceResult)(nil),
 		(*AsyncNodeEvent_UpgradeStatus)(nil),
@@ -2701,6 +2776,7 @@ func file_tenon_gateway_v1_async_events_proto_init() {
 		(*AsyncNodeEvent_RemoteDesktopStatus)(nil),
 		(*AsyncNodeEvent_PluginLifecycle)(nil),
 		(*AsyncNodeEvent_DriftProbeResult)(nil),
+		(*AsyncNodeEvent_PluginNodeAction)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -2708,7 +2784,7 @@ func file_tenon_gateway_v1_async_events_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_tenon_gateway_v1_async_events_proto_rawDesc), len(file_tenon_gateway_v1_async_events_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   25,
+			NumMessages:   26,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
