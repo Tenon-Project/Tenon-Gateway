@@ -22,6 +22,16 @@ import (
 	nodev1 "tenon/gateway/pkg/tenonproto/tenon/node/v1"
 )
 
+func TestPluginInvokeTimeout(t *testing.T) {
+	const invoke = "/tenon.node.v1.PluginService/Invoke"
+	if resolveRPCTimeout(invoke, 2500000, 30000) != 2500*time.Second ||
+		resolveRPCTimeout(invoke, 0, 30000) != 30*time.Second ||
+		resolveRPCTimeout(invoke, 4000000, 30000) != time.Hour ||
+		resolveRPCTimeout("/other", 2500000, 30000) != 10*time.Minute {
+		t.Fatal("unexpected node RPC deadline")
+	}
+}
+
 func TestRawBytesCodecNameMatchesGrpclibProto(t *testing.T) {
 	// grpclib validates application/grpc+<subtype> against ProtoCodec's "proto".
 	if got := (RawBytesCodec{}).Name(); got != "proto" {

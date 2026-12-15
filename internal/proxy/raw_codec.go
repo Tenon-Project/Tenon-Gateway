@@ -177,7 +177,7 @@ func (e *Engine) InvokeUnary(ctx context.Context, req *internalv1.InvokeNodeUnar
 
 	callCtx := ctx
 	var cancel context.CancelFunc
-	callCtx, cancel = context.WithTimeout(ctx, resolveRPCTimeout(req.TimeoutMs, policy.DefaultTimeoutMs))
+	callCtx, cancel = context.WithTimeout(ctx, resolveRPCTimeout(req.FullMethod, req.TimeoutMs, policy.DefaultTimeoutMs))
 	defer cancel()
 
 	callCtx = buildOutgoingMetadataContext(callCtx, req.ActorUserId, req.TraceId, req.ForwardMetadata)
@@ -239,7 +239,7 @@ func (e *Engine) InvokeServerStream(req *internalv1.InvokeNodeServerStreamReques
 	e.totalReverseRPCs.Add(1)
 
 	callCtx := outStream.Context()
-	callCtx, cancel := context.WithTimeout(callCtx, resolveRPCTimeout(req.TimeoutMs, policy.DefaultTimeoutMs))
+	callCtx, cancel := context.WithTimeout(callCtx, resolveRPCTimeout(req.FullMethod, req.TimeoutMs, policy.DefaultTimeoutMs))
 	defer cancel()
 
 	callCtx = buildOutgoingMetadataContext(callCtx, req.ActorUserId, req.TraceId, req.ForwardMetadata)
@@ -304,7 +304,7 @@ func (e *Engine) InvokeServerStream(req *internalv1.InvokeNodeServerStreamReques
 	}
 }
 
-func resolveRPCTimeout(timeoutMs, defaultTimeoutMs uint32) time.Duration {
+func resolveRPCTimeout(method string, timeoutMs, defaultTimeoutMs uint32) time.Duration {
 	if timeoutMs == 0 {
 		timeoutMs = defaultTimeoutMs
 		if timeoutMs == 0 {
@@ -312,8 +312,12 @@ func resolveRPCTimeout(timeoutMs, defaultTimeoutMs uint32) time.Duration {
 		}
 	}
 	timeout := time.Duration(timeoutMs) * time.Millisecond
-	if timeout > maxNodeRPCTimeout {
-		return maxNodeRPCTimeout
+	limit := maxNodeRPCTimeout
+	if method == "/tenon.node.v1.PluginService/Invoke" {
+		limit = time.Hour
+	}
+	if timeout > limit {
+		return limit
 	}
 	return timeout
 }
