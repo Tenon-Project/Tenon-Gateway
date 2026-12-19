@@ -1,0 +1,149 @@
+{
+  "name_normalization": [
+    {
+      "input": "Foo_Bar.baz",
+      "expected": "foo-bar-baz"
+    },
+    {
+      "input": "Foo__Bar...baz",
+      "expected": "foo-bar-baz"
+    },
+    {
+      "input": "A",
+      "expected": "a"
+    },
+    {
+      "input": "already-normal",
+      "expected": "already-normal"
+    },
+    {
+      "input": "flit_core",
+      "expected": "flit-core"
+    },
+    {
+      "input": "Foo...Bar___Baz-qux",
+      "expected": "foo-bar-baz-qux"
+    }
+  ],
+  "projects": [
+    {
+      "name": "demo-pkg",
+      "source_url": "https://proxy.example/pip/simple/demo-pkg/",
+      "format": "html",
+      "body": "<!DOCTYPE html>\n<html>\n  <head><title>Links for demo-pkg</title></head>\n  <body>\n  <h1>Links for demo-pkg</h1>\n  <a href=\"../../files/af01/demo_pkg-1.0-py3-none-any.whl#sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" data-core-metadata=\"sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\">demo_pkg-1.0-py3-none-any.whl</a><br/>\n  <a href=\"../../files/af02/demo_pkg-2.0-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl%2Bcu124#sha256=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\" data-dist-info-metadata=\"sha256=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\">demo_pkg-2.0-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl%2Bcu124</a><br/>\n  <a href=\"../../files/af03/demo_pkg-1.5.tar.gz#sha256=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" data-yanked=\"superseded by 2.0\">demo_pkg-1.5.tar.gz</a><br/>\n  </body>\n</html>\n",
+      "files": [
+        {
+          "filename": "demo_pkg-1.0-py3-none-any.whl",
+          "url": "https://proxy.example/pip/files/af01/demo_pkg-1.0-py3-none-any.whl",
+          "hashes": {
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "core_metadata_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "metadata_field": "data-core-metadata",
+          "requires_python": null,
+          "yanked": false,
+          "yanked_reason": null
+        },
+        {
+          "filename": "demo_pkg-2.0-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl%2Bcu124",
+          "url": "https://proxy.example/pip/files/af02/demo_pkg-2.0-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl%2Bcu124",
+          "hashes": {
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          "core_metadata_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "metadata_field": "data-dist-info-metadata",
+          "requires_python": null,
+          "yanked": false,
+          "yanked_reason": null
+        },
+        {
+          "filename": "demo_pkg-1.5.tar.gz",
+          "url": "https://proxy.example/pip/files/af03/demo_pkg-1.5.tar.gz",
+          "hashes": {
+            "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "core_metadata_hash": null,
+          "metadata_field": null,
+          "requires_python": null,
+          "yanked": true,
+          "yanked_reason": "superseded by 2.0"
+        }
+      ]
+    },
+    {
+      "name": "demo-alt",
+      "source_url": "https://proxy.example/pip/simple/demo-alt/",
+      "format": "json",
+      "body": "{\n  \"meta\": {\n    \"api-version\": \"1.0\"\n  },\n  \"name\": \"demo-alt\",\n  \"files\": [\n    {\n      \"filename\": \"demo_alt-0.1-py3-none-any.whl\",\n      \"url\": \"https://files.example/direct/demo_alt-0.1-py3-none-any.whl\",\n      \"hashes\": {\n        \"sha256\": \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"\n      },\n      \"requires-python\": \">=3.9,<4\",\n      \"yanked\": true\n    }\n  ]\n}",
+      "files": [
+        {
+          "filename": "demo_alt-0.1-py3-none-any.whl",
+          "url": "https://files.example/direct/demo_alt-0.1-py3-none-any.whl",
+          "hashes": {
+            "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          },
+          "core_metadata_hash": null,
+          "metadata_field": "core-metadata",
+          "requires_python": ">=3.9,<4",
+          "yanked": true,
+          "yanked_reason": null
+        }
+      ]
+    },
+    {
+      "name": "demo-sparse",
+      "source_url": "https://proxy.example/pip/simple/demo-sparse/",
+      "format": "html",
+      "body": "<!DOCTYPE html>\n<html><body>\n<a href=\"../files/af04/demo_sparse-0.0.1.tar.gz#sha256=00000000000000000000000000000000000000000000000000000000000000123\">demo_sparse-0.0.1.tar.gz</a><br/>\n</body></html>\n",
+      "files": [
+        {
+          "filename": "demo_sparse-0.0.1.tar.gz",
+          "url": "https://proxy.example/pip/files/af04/demo_sparse-0.0.1.tar.gz",
+          "hashes": {
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000123"
+          },
+          "core_metadata_hash": null,
+          "metadata_field": null,
+          "requires_python": null,
+          "yanked": false,
+          "yanked_reason": null
+        }
+      ]
+    }
+  ],
+  "root_page_projects": [
+    "demo-alt",
+    "demo-pkg",
+    "demo-sparse"
+  ],
+  "error_samples": [
+    {
+      "name": "upstream_error_html",
+      "http_status": 502,
+      "content_type": "text/html",
+      "body": "<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1><p>upstream temporarily unavailable</p></body></html>",
+      "expect_parsed_as_project": false
+    },
+    {
+      "name": "login_page_html",
+      "http_status": 200,
+      "content_type": "text/html",
+      "body": "<html><head><title>Sign in</title></head><body><h1>Sign in</h1><form action=\"/login\"><input name=\"password\"/></form></body></html>",
+      "expect_parsed_as_project": false
+    },
+    {
+      "name": "unknown_project_404",
+      "http_status": 404,
+      "content_type": "text/plain",
+      "body": "not found",
+      "expect_parsed_as_project": false
+    },
+    {
+      "name": "incompatible_major_version",
+      "http_status": 200,
+      "content_type": "application/vnd.pypi.simple.v2+json",
+      "body": "{\"meta\":{\"api-version\":\"2.0\"},\"name\":\"demo-alt\",\"projects\":[],\"files\":[]}",
+      "expect_parsed_as_project": false
+    }
+  ]
+}
