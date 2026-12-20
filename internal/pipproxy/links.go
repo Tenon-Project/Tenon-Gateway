@@ -24,6 +24,10 @@ var ErrForbidden = errors.New("pip session forbidden")
 // ErrNotFound 表示项目或文件不存在（可见性不泄露）。
 var ErrNotFound = errors.New("pip resource not found")
 
+// ErrUnavailable 表示上游策略视图或缓存未就绪（Panel 桥不可达、缓存
+// 未命中且无回源地址等）；网关按 503 拒绝，不降级放行。
+var ErrUnavailable = errors.New("pip upstream view unavailable")
+
 // isValidCanonicalName 校验归一名只含小写字母、数字与连字符。
 //
 // 归一后仍含路径元字符（/ ? # : 等）的输入一律 404，重定向 Location

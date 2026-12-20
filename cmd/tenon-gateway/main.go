@@ -19,6 +19,8 @@ import (
 	"tenon/gateway/internal/events"
 	"tenon/gateway/internal/internalrpc"
 	"tenon/gateway/internal/pki"
+	"tenon/gateway/internal/pipbridge"
+	"tenon/gateway/internal/pipproxy"
 	"tenon/gateway/internal/proxy"
 	"tenon/gateway/internal/telemetry"
 	"tenon/gateway/internal/tunnel"
@@ -131,6 +133,24 @@ func main() {
 		Events:            evPub,
 	})
 
+	// pip 中央代理只读入口：GATEWAY_PIP_ADDR 留空即不启用（行为可预测，
+	// 不影响既有节点控制通道）；策略视图全部经内部桥调 Panel。
+	pipSrv := pipproxy.NewServer(pipproxy.ServerConfig{
+		BasePath: cfg.PipBasePath,
+		Provider: pipbridge.NewBridge(pipbridge.Config{
+			PanelURL:      cfg.PanelInternalURL,
+			Secret:        cfg.InternalSecret,
+			ObjectBaseURL: cfg.PipObjectBaseURL,
+		}),
+		Resolver: pipbridge.NewBridge(pipbridge.Config{
+			PanelURL:      cfg.PanelInternalURL,
+			Secret:        cfg.InternalSecret,
+			ObjectBaseURL: cfg.PipObjectBaseURL,
+		}),
+		ConcurrencyLimit: cfg.PipConcurrency,
+		RequestTimeout:   cfg.PipRequestTimeout,
+	})
+
 	mtlsLn, err := net.Listen("tcp", cfg.MTLSAddr)
 	if err != nil {
 		slog.Error("failed to listen on mTLS addr", "addr", cfg.MTLSAddr, "error", err)
@@ -147,6 +167,17 @@ func main() {
 		os.Exit(1)
 	}
 
+	// pip 入口按需监听（零值关闭）；独立并发预算与超时已由 Server 封装
+	var pipLn net.Listener
+	if cfg.PipAddr != "" {
+		pipLn, err = net.Listen("tcp", cfg.PipAddr)
+		if err != nil {
+			slog.Error("failed to listen on pip addr", "addr", cfg.PipAddr, "error", err)
+			os.Exit(1)
+		}
+		slog.Info("pip proxy entry enabled", "pip_addr", cfg.PipAddr, "base_path", cfg.PipBasePath)
+	}
+
 	slog.Info("tenon-gateway started",
 		"gateway_id", cfg.GatewayID,
 		"mtls_addr", mtlsLn.Addr().String(),
@@ -155,7 +186,7 @@ func main() {
 	)
 
 	var wg sync.WaitGroup
-	errCh := make(chan error, 3)
+	errCh := make(chan error, 4)
 
 	wg.Add(1)
 	go func() {
@@ -180,6 +211,22 @@ func main() {
 			errCh <- err
 		}
 	}()
+
+	if pipLn != nil {
+		pipHTTP := &http.Server{Handler: pipSrv.Handler()}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := pipHTTP.Serve(pipLn); err != nil && ctx.Err() == nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+		defer func() {
+			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer shutdownCancel()
+			_ = pipHTTP.Shutdown(shutdownCtx)
+		}()
+	}
 
 	select {
 	case <-ctx.Done():

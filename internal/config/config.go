@@ -42,6 +42,12 @@ type Config struct {
 	MaxRecvMsgSize    int
 	WSAllowedOrigins  []string
 	ShutdownTimeout   time.Duration
+
+	PipAddr           string
+	PipBasePath       string
+	PipObjectBaseURL  string
+	PipConcurrency    int
+	PipRequestTimeout time.Duration
 }
 
 // LoadFromEnv constructs Config from environment variables with safe defaults.
@@ -104,6 +110,11 @@ func LoadFromEnv() Config {
 		MaxRecvMsgSize:         envIntOrDefault("GATEWAY_MAX_RECV_MSG_SIZE", 32*1024*1024),
 		WSAllowedOrigins:       wsOrigins,
 		ShutdownTimeout:        envDurationOrDefault("GATEWAY_SHUTDOWN_TIMEOUT", 10*time.Second),
+		PipAddr:                envOrDefault("GATEWAY_PIP_ADDR", ""),
+		PipBasePath:            envOrDefault("GATEWAY_PIP_BASE_PATH", "/pip"),
+		PipObjectBaseURL:       strings.TrimSpace(os.Getenv("GATEWAY_PIP_OBJECT_BASE_URL")),
+		PipConcurrency:         envIntOrDefault("GATEWAY_PIP_CONCURRENCY", 32),
+		PipRequestTimeout:      envDurationOrDefault("GATEWAY_PIP_REQUEST_TIMEOUT", 15*time.Second),
 	}
 }
 
