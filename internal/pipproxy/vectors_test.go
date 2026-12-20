@@ -68,7 +68,8 @@ func TestVectorCopyComplete(t *testing.T) {
 	if !ok {
 		t.Fatal("缺少 demo-sparse 样本")
 	}
-	if !strings.HasSuffix(demoSparse.Files[0].URL, "/files/af04/demo_sparse-0.0.1.tar.gz") {
+	// ../files/af04 相对 .../simple/demo-sparse/ 按 RFC 3986 上一层
+	if !strings.HasSuffix(demoSparse.Files[0].URL, "/simple/files/af04/demo_sparse-0.0.1.tar.gz") {
 		t.Fatalf("demo-sparse 相对链接解析结果异常: %s", demoSparse.Files[0].URL)
 	}
 
