@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"time"
 )
 
@@ -48,10 +47,6 @@ func (s *Server) transferFile(w http.ResponseWriter, r *http.Request, resolution
 	if target == nil {
 		// 既无缓存跳转也无回源地址：缓存未就绪，不可伪造成功
 		http.Error(w, "file not ready", http.StatusServiceUnavailable)
-		return
-	}
-	if s.transfer.MaxForwardBytes > 0 && contentLengthOver(r, target, s.transfer.MaxForwardBytes) {
-		http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 
@@ -97,20 +92,18 @@ func (s *Server) transferFile(w http.ResponseWriter, r *http.Request, resolution
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	buf := make([]byte, s.copyBuffer())
-	_, _ = io.CopyBuffer(w, resp.Body, buf)
-}
-
-// contentLengthOver 预检转发体量上限（Content-Length 已知时）。
-func contentLengthOver(r *http.Request, target *url.URL, max int64) bool {
-	// Range 请求的分片大小不确定，放行由实际流计（上限在响应头之外
-	// 无法精确预判；超限风险由 MaxForwardBytes 的真实计数在接入侧兜底）
-	_ = target
-	if r.Header.Get("Range") != "" {
-		return false
+	// MaxForwardBytes 以真实流计数执行（Content-Length 可被上游伪造，
+	// 截断以实际转发字节为准）；超限断流，网关连接不被拖垮
+	bodyReader := io.Reader(resp.Body)
+	if s.transfer.MaxForwardBytes > 0 {
+		bodyReader = io.LimitReader(resp.Body, s.transfer.MaxForwardBytes+1)
 	}
-	// 由调用方传入的 Content-Length 在 Do 之后才已知；此处保守放行
-	return false
+	buf := make([]byte, s.copyBuffer())
+	copied, _ := io.CopyBuffer(w, bodyReader, buf)
+	if s.transfer.MaxForwardBytes > 0 && copied > s.transfer.MaxForwardBytes {
+		// 响应头已写出：只能断流（客户端按截断重试或报错，不伪造成功）
+		return
+	}
 }
 
 // copyBuffer 返回流式拷贝缓冲大小。
