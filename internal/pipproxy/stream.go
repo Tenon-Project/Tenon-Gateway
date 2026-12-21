@@ -3,6 +3,7 @@ package pipproxy
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,6 +13,20 @@ import (
 
 type StreamResolver interface {
 	ResolveAt(ctx context.Context, authorization, id, filename string, offset int64) (*FileResolution, error)
+}
+
+func resolveStreamPart(ctx context.Context, reader StreamResolver, auth, id, filename string, offset int64) (*FileResolution, error) {
+	for attempt := 0; ; attempt++ {
+		file, err := reader.ResolveAt(ctx, auth, id, filename, offset)
+		if !errors.Is(err, ErrUnavailable) || attempt >= 3 {
+			return file, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After((250 * time.Millisecond) << attempt):
+		}
+	}
 }
 
 func (s *Server) streamParts(w http.ResponseWriter, r *http.Request, reader StreamResolver, file *FileResolution, filename string) {
@@ -102,7 +117,7 @@ func (s *Server) streamParts(w http.ResponseWriter, r *http.Request, reader Stre
 				return
 			}
 		}
-		next, err := reader.ResolveAt(r.Context(), auth, id, filename, offset)
+		next, err := resolveStreamPart(r.Context(), reader, auth, id, filename, offset)
 		if err != nil {
 			slog.Warn("pip stream state unavailable", "bytes", offset, "reason", fmt.Sprintf("%T", err))
 			fail()
