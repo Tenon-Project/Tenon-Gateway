@@ -45,7 +45,6 @@ type Config struct {
 
 	PipAddr           string
 	PipBasePath       string
-	PipObjectBaseURL  string
 	PipConcurrency    int
 	PipRequestTimeout time.Duration
 }
@@ -112,9 +111,8 @@ func LoadFromEnv() Config {
 		ShutdownTimeout:        envDurationOrDefault("GATEWAY_SHUTDOWN_TIMEOUT", 10*time.Second),
 		PipAddr:                envOrDefault("GATEWAY_PIP_ADDR", ""),
 		PipBasePath:            envOrDefault("GATEWAY_PIP_BASE_PATH", "/pip"),
-		PipObjectBaseURL:       strings.TrimSpace(os.Getenv("GATEWAY_PIP_OBJECT_BASE_URL")),
 		PipConcurrency:         envIntOrDefault("GATEWAY_PIP_CONCURRENCY", 32),
-		PipRequestTimeout:      envDurationOrDefault("GATEWAY_PIP_REQUEST_TIMEOUT", 15*time.Second),
+		PipRequestTimeout:      envDurationOrDefault("GATEWAY_PIP_REQUEST_TIMEOUT", 75*time.Second),
 	}
 }
 

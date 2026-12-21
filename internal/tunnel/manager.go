@@ -469,6 +469,7 @@ func (m *Manager) Handshake(ctx context.Context, req *gatewayv1.HandshakeRequest
 		_, _ = m.opts.Events.PublishEvent(ctx, "node.online", nodeUUID, map[string]any{
 			"node_uuid":          nodeUUID,
 			"node_name":          nodeName,
+			"agent_version":      strings.TrimSpace(req.GetAgentVersion()),
 			"gateway_id":         m.opts.GatewayID,
 			"internal_grpc_addr": m.opts.InternalAdvertiseAddr,
 			"conn_epoch":         connEpoch,

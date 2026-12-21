@@ -128,7 +128,13 @@ func (s *Server) handleSimpleRoot(w http.ResponseWriter, r *http.Request) {
 //   - 逐次鉴权，签名查询串不落日志。
 
 // projectVisible 判断项目在会话授权集合内。
+//
+// GroupScoped 会话（未限定单项目）对组内任意规范名放行：项目页的
+// 真实候选仍由 Panel 桥按上游事实返回，冷缓存首访不因快照未产生被拒。
 func (s *Server) projectVisible(policy *SessionPolicy, canonical string) bool {
+	if policy.GroupScoped {
+		return true
+	}
 	for _, name := range policy.ProjectList {
 		if name == canonical {
 			return true

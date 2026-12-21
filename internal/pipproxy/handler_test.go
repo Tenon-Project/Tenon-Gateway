@@ -2,8 +2,10 @@ package pipproxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -281,7 +283,7 @@ func TestFileDownloadDecisionChain(t *testing.T) {
 			opaque: {
 				OpaqueID: opaque, Filename: "x.whl",
 				UpstreamTarget: upstreamURL,
-				ExpectedSHA256: strings.Repeat("a", 64),
+				ExpectedSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("full-content"))),
 				DirectAllowed:  false,
 			},
 		},

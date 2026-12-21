@@ -23,17 +23,13 @@ const (
 )
 
 type TerminalCreateSession struct {
-	state             protoimpl.MessageState `protogen:"open.v1"`
-	Index             string                 `protobuf:"bytes,1,opt,name=index,proto3" json:"index,omitempty"`
-	Host              string                 `protobuf:"bytes,2,opt,name=host,proto3" json:"host,omitempty"`
-	Port              uint32                 `protobuf:"varint,3,opt,name=port,proto3" json:"port,omitempty"`
-	Username          string                 `protobuf:"bytes,4,opt,name=username,proto3" json:"username,omitempty"`
-	PasswordEncrypted string                 `protobuf:"bytes,5,opt,name=password_encrypted,json=passwordEncrypted,proto3" json:"password_encrypted,omitempty"`
-	Cols              uint32                 `protobuf:"varint,6,opt,name=cols,proto3" json:"cols,omitempty"`
-	Rows              uint32                 `protobuf:"varint,7,opt,name=rows,proto3" json:"rows,omitempty"`
-	// 仅当 Panel 票据已校验 terminal.pivot 与 SSRF 策略后置为 true；
-	// Node 侧据此允许连接非 loopback 的 SSH 目标。
-	AllowPivot    bool `protobuf:"varint,8,opt,name=allow_pivot,json=allowPivot,proto3" json:"allow_pivot,omitempty"`
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Index         string                 `protobuf:"bytes,1,opt,name=index,proto3" json:"index,omitempty"`
+	Username      string                 `protobuf:"bytes,4,opt,name=username,proto3" json:"username,omitempty"`
+	Cols          uint32                 `protobuf:"varint,6,opt,name=cols,proto3" json:"cols,omitempty"`
+	Rows          uint32                 `protobuf:"varint,7,opt,name=rows,proto3" json:"rows,omitempty"`
+	OsUser        string                 `protobuf:"bytes,9,opt,name=os_user,json=osUser,proto3" json:"os_user,omitempty"`
+	Shell         string                 `protobuf:"bytes,10,opt,name=shell,proto3" json:"shell,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -75,30 +71,9 @@ func (x *TerminalCreateSession) GetIndex() string {
 	return ""
 }
 
-func (x *TerminalCreateSession) GetHost() string {
-	if x != nil {
-		return x.Host
-	}
-	return ""
-}
-
-func (x *TerminalCreateSession) GetPort() uint32 {
-	if x != nil {
-		return x.Port
-	}
-	return 0
-}
-
 func (x *TerminalCreateSession) GetUsername() string {
 	if x != nil {
 		return x.Username
-	}
-	return ""
-}
-
-func (x *TerminalCreateSession) GetPasswordEncrypted() string {
-	if x != nil {
-		return x.PasswordEncrypted
 	}
 	return ""
 }
@@ -117,11 +92,18 @@ func (x *TerminalCreateSession) GetRows() uint32 {
 	return 0
 }
 
-func (x *TerminalCreateSession) GetAllowPivot() bool {
+func (x *TerminalCreateSession) GetOsUser() string {
 	if x != nil {
-		return x.AllowPivot
+		return x.OsUser
 	}
-	return false
+	return ""
+}
+
+func (x *TerminalCreateSession) GetShell() string {
+	if x != nil {
+		return x.Shell
+	}
+	return ""
 }
 
 type TerminalInput struct {
@@ -804,17 +786,15 @@ var File_tenon_node_v1_terminal_proto protoreflect.FileDescriptor
 
 const file_tenon_node_v1_terminal_proto_rawDesc = "" +
 	"\n" +
-	"\x1ctenon/node/v1/terminal.proto\x12\rtenon.node.v1\x1a\x1etenon/options/v1/options.proto\"\xe9\x01\n" +
+	"\x1ctenon/node/v1/terminal.proto\x12\rtenon.node.v1\x1a\x1etenon/options/v1/options.proto\"\xe5\x01\n" +
 	"\x15TerminalCreateSession\x12\x14\n" +
-	"\x05index\x18\x01 \x01(\tR\x05index\x12\x12\n" +
-	"\x04host\x18\x02 \x01(\tR\x04host\x12\x12\n" +
-	"\x04port\x18\x03 \x01(\rR\x04port\x12\x1a\n" +
-	"\busername\x18\x04 \x01(\tR\busername\x12-\n" +
-	"\x12password_encrypted\x18\x05 \x01(\tR\x11passwordEncrypted\x12\x12\n" +
+	"\x05index\x18\x01 \x01(\tR\x05index\x12\x1a\n" +
+	"\busername\x18\x04 \x01(\tR\busername\x12\x12\n" +
 	"\x04cols\x18\x06 \x01(\rR\x04cols\x12\x12\n" +
-	"\x04rows\x18\a \x01(\rR\x04rows\x12\x1f\n" +
-	"\vallow_pivot\x18\b \x01(\bR\n" +
-	"allowPivot\"Q\n" +
+	"\x04rows\x18\a \x01(\rR\x04rows\x12\x17\n" +
+	"\aos_user\x18\t \x01(\tR\x06osUser\x12\x14\n" +
+	"\x05shell\x18\n" +
+	" \x01(\tR\x05shellJ\x04\b\x02\x10\x03J\x04\b\x03\x10\x04J\x04\b\x05\x10\x06J\x04\b\b\x10\tR\x04hostR\x04portR\x12password_encryptedR\vallow_pivot\"Q\n" +
 	"\rTerminalInput\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12\x12\n" +
 	"\x04data\x18\x02 \x01(\fR\x04data\x12\x18\n" +

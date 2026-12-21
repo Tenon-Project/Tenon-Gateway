@@ -199,12 +199,15 @@ func TestCheckOriginRejectsEmbeddedHostInPathOrQuery(t *testing.T) {
 
 func TestBuildTerminalCreateFrameTicketTargetIsAuthoritative(t *testing.T) {
 	ticket := &WSTicket{
-		AllowPivot: true,
 		Terminal: &WSTerminalPreset{
-			Host: "10.0.0.5", Port: 2222, Username: "admin", Cols: 120, Rows: 40,
+			Username: "admin",
+			OsUser:   "deploy",
+			Shell:    "/bin/bash",
+			Cols:     120,
+			Rows:     40,
 		},
 	}
-	raw := json.RawMessage(`{"host":"evil.example.com","port":22,"username":"root","cols":80,"rows":24}`)
+	raw := json.RawMessage(`{"os_user":"root","shell":"/bin/sh","cols":80,"rows":24}`)
 
 	frame, cols, rows, reason := buildTerminalCreateFrame(raw, ticket)
 	if reason != "" {
@@ -214,37 +217,37 @@ func TestBuildTerminalCreateFrameTicketTargetIsAuthoritative(t *testing.T) {
 	if create == nil {
 		t.Fatal("expected CreateSession frame")
 	}
-	if create.Host != "10.0.0.5" || create.Port != 2222 {
-		t.Fatalf("ticket host/port must win: %+v", create)
-	}
-	if !create.AllowPivot {
-		t.Fatal("ticket allow_pivot must be propagated")
+	if create.OsUser != "deploy" || create.Shell != "/bin/bash" {
+		t.Fatalf("ticket os_user/shell must remain authoritative: %+v", create)
 	}
 	if cols != 80 || rows != 24 {
 		t.Fatalf("browser-provided size should be kept: cols=%d rows=%d", cols, rows)
 	}
 
 	fallback, _, _, reason := buildTerminalCreateFrame(
-		json.RawMessage(`{"port":2222}`),
+		json.RawMessage(`{}`),
 		ticket,
 	)
 	if reason != "" {
 		t.Fatalf("unexpected reject reason: %s", reason)
 	}
-	if fallback.GetCreateSession().Username != "admin" {
-		t.Fatal("ticket username should be used when browser omits it")
+	if fallback.GetCreateSession().Username != "admin" || fallback.GetCreateSession().OsUser != "deploy" || fallback.GetCreateSession().Shell != "/bin/bash" {
+		t.Fatalf("ticket preset fields should be used when browser omits them: %+v", fallback.GetCreateSession())
 	}
 }
 
-func TestBuildTerminalCreateFrameRejectsPivotWithoutPermission(t *testing.T) {
-	raw := json.RawMessage(`{"host":"10.0.0.5","port":22}`)
-	if _, _, _, reason := buildTerminalCreateFrame(raw, &WSTicket{}); reason == "" {
-		t.Fatal("expected pivot rejection for non-loopback browser host")
-	}
-
-	ticket := &WSTicket{Terminal: &WSTerminalPreset{Host: "10.0.0.5", Port: 22}}
-	if _, _, _, reason := buildTerminalCreateFrame(nil, ticket); reason == "" {
-		t.Fatal("expected pivot rejection for non-loopback ticket target")
+func TestBuildTerminalCreateFrameRejectsLegacySSHFields(t *testing.T) {
+	for _, payload := range []string{
+		`{"host":"10.0.0.5","port":22}`,
+		`{"host":"127.0.0.1"}`,
+		`{"port":22}`,
+		`{"password_encrypted":"enc-secret"}`,
+		`{"encrypted_password":"enc-secret"}`,
+		`{"allow_pivot":true}`,
+	} {
+		if _, _, _, reason := buildTerminalCreateFrame(json.RawMessage(payload), &WSTicket{}); reason == "" {
+			t.Fatalf("expected legacy SSH field rejection for payload %s", payload)
+		}
 	}
 }
 
@@ -383,12 +386,11 @@ func TestTerminalWSFirstFrameHMACSignatureAndPresetFallbackAndCast(t *testing.T)
 		IssuedAt:    time.Now().Unix(),
 		ExpiresIn:   30,
 		Terminal: &WSTerminalPreset{
-			Host:              "127.0.0.1",
-			Port:              2222,
-			Username:          "deploy",
-			PasswordEncrypted: "enc-cred-v1",
-			Cols:              100,
-			Rows:              30,
+			Username: "deploy",
+			OsUser:   "deploy",
+			Shell:    "/bin/bash",
+			Cols:     100,
+			Rows:     30,
 			CommandPolicy: WSTicketCommandPolicy{
 				Enable:             true,
 				DisableCommandList: "rm\\s+-rf\\s+/\nmkfs\\.",
@@ -421,10 +423,10 @@ func TestTerminalWSFirstFrameHMACSignatureAndPresetFallbackAndCast(t *testing.T)
 		termMock.mu.Unlock()
 		t.Fatal("expected Node TerminalServiceServer to verify HMAC-SHA512 signature on first frame")
 	}
-	if termMock.firstCreate == nil || termMock.firstCreate.Port != 2222 || termMock.firstCreate.Username != "deploy" || termMock.firstCreate.PasswordEncrypted != "enc-cred-v1" {
+	if termMock.firstCreate == nil || termMock.firstCreate.Username != "deploy" || termMock.firstCreate.OsUser != "deploy" || termMock.firstCreate.Shell != "/bin/bash" || termMock.firstCreate.Cols != 100 || termMock.firstCreate.Rows != 30 {
 		fc := termMock.firstCreate
 		termMock.mu.Unlock()
-		t.Fatalf("expected ticket.Terminal preset fallback in first frame, got %+v", fc)
+		t.Fatalf("expected local PTY preset fallback in first frame, got %+v", fc)
 	}
 	termMock.mu.Unlock()
 

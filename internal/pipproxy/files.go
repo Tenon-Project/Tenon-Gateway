@@ -18,6 +18,8 @@ var ErrDirectAllowed = errors.New("direct download allowed")
 
 // FileResolution 是文件引用解析后的取件决策。
 type FileResolution struct {
+	Stream   string
+	ChunkURL string
 	// OpaqueID 是请求里的不透明引用（服务端签发）。
 	OpaqueID string
 	// Filename 对外文件名（引用表绑定）。
@@ -55,12 +57,22 @@ func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
 	opaqueID := parts[0]
 	filename := parts[1]
 
-	resolution, err := s.resolveFile(r, auth, opaqueID)
+	var resolution *FileResolution
+	var err error
+	if reader, ok := s.cfg.Resolver.(StreamResolver); ok {
+		resolution, err = reader.ResolveAt(r.Context(), auth, opaqueID, filename, 0)
+		if err == nil && resolution != nil && resolution.Stream != "" {
+			s.streamParts(w, r, reader, resolution, filename)
+			return
+		}
+	} else {
+		resolution, err = s.resolveFile(r, auth, opaqueID)
+	}
 	if err != nil {
 		writeAuthError(w, err)
 		return
 	}
-	if resolution.Filename != filename {
+	if resolution == nil || resolution.Filename != filename {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}

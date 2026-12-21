@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"tenon/gateway/internal/pipproxy"
@@ -28,9 +29,6 @@ type Config struct {
 	Client *http.Client
 	// Timeout 单次桥接请求上限（0 用默认 10s）。
 	Timeout time.Duration
-	// ObjectBaseURL 是缓存对象对外只读基址（S3 票据代理形态；
-	// 空串时命中缓存也只走网关转发，不签发跳转）。
-	ObjectBaseURL string
 }
 
 const (
@@ -61,7 +59,11 @@ func NewBridge(cfg Config) *Bridge {
 }
 
 // callPOST 执行一次内部桥调用并把 data 解到 out（严格未知字段拒绝）。
-func (b *Bridge) callPOST(ctx context.Context, path string, payload any, out any) error {
+func (b *Bridge) callPOST(ctx context.Context, path string, payload map[string]any, out any) error {
+	authorization, _ := payload["authorization"].(string)
+	if strings.TrimSpace(authorization) == "" {
+		return pipproxy.ErrUnauthorized
+	}
 	if b.cfg.PanelURL == "" || b.cfg.Secret == "" {
 		return fmt.Errorf("pip bridge is not configured")
 	}
@@ -101,11 +103,13 @@ func (b *Bridge) callPOST(ctx context.Context, path string, payload any, out any
 		return fmt.Errorf("%w: bridge response exceeds limit", pipproxy.ErrUnavailable)
 	}
 	var envelope struct {
-		Status int             `json:"status"`
-		Data   json.RawMessage `json:"data"`
+		Status  int             `json:"status"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
+	// 顶层 envelope 允许未知字段（Panel 统一响应含 message 等公共字段）；
+	// data 载荷仍严格拒绝未知字段
 	if err := decoder.Decode(&envelope); err != nil {
 		return fmt.Errorf("%w: decode bridge response: %v", pipproxy.ErrUnavailable, err)
 	}
@@ -125,11 +129,12 @@ func (b *Bridge) callPOST(ctx context.Context, path string, payload any, out any
 // AuthorizeSession 实现 pipproxy.PolicyProvider（索引根页/项目页鉴权）。
 func (b *Bridge) AuthorizeSession(ctx context.Context, authorization string) (*pipproxy.SessionPolicy, error) {
 	var data struct {
-		SessionID string   `json:"session_id"`
-		GroupID   string   `json:"group_id"`
-		Projects  []string `json:"projects"`
+		SessionID   string   `json:"session_id"`
+		GroupID     string   `json:"group_id"`
+		Projects    []string `json:"projects"`
+		GroupScoped bool     `json:"group_scoped"`
 	}
-	if err := b.callPOST(ctx, authorizePath, map[string]string{"authorization": authorization}, &data); err != nil {
+	if err := b.callPOST(ctx, authorizePath, map[string]any{"authorization": authorization}, &data); err != nil {
 		return nil, err
 	}
 	if data.SessionID == "" {
@@ -139,13 +144,15 @@ func (b *Bridge) AuthorizeSession(ctx context.Context, authorization string) (*p
 		SessionID:   data.SessionID,
 		GroupID:     data.GroupID,
 		ProjectList: data.Projects,
+		GroupScoped: data.GroupScoped,
 	}, nil
 }
 
 // ProjectFiles 实现 pipproxy.ProjectFilesProvider（项目页候选文件）。
 func (b *Bridge) ProjectFiles(ctx context.Context, authorization, canonical string) ([]pipproxy.ProjectFileEntry, error) {
 	var data struct {
-		Files []struct {
+		Pending bool `json:"pending"`
+		Files   []struct {
 			Filename       string            `json:"filename"`
 			Hashes         map[string]string `json:"hashes"`
 			RequiresPython string            `json:"requires_python"`
@@ -153,16 +160,27 @@ func (b *Bridge) ProjectFiles(ctx context.Context, authorization, canonical stri
 			YankedReason   string            `json:"yanked_reason"`
 		} `json:"files"`
 	}
-	payload := map[string]string{"authorization": authorization, "canonical_name": canonical}
-	if err := b.callPOST(ctx, projectPath, payload, &data); err != nil {
-		return nil, err
+	payload := map[string]any{"authorization": authorization, "canonical_name": canonical}
+	for {
+		data.Pending = false
+		if err := b.callPOST(ctx, projectPath, payload, &data); err != nil {
+			return nil, err
+		}
+		if !data.Pending {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(400 * time.Millisecond):
+		}
 	}
 	entries := make([]pipproxy.ProjectFileEntry, 0, len(data.Files))
 	for _, file := range data.Files {
 		if file.Filename == "" {
 			return nil, fmt.Errorf("%w: bridge returned empty filename", pipproxy.ErrUnavailable)
 		}
-		metadataHash := file.Hashes["sha256"]
+		metadataHash := ""
 		entries = append(entries, pipproxy.ProjectFileEntry{
 			Filename:       file.Filename,
 			Hashes:         file.Hashes,
@@ -178,14 +196,24 @@ func (b *Bridge) ProjectFiles(ctx context.Context, authorization, canonical stri
 
 // Resolve 实现 pipproxy.Resolver（文件取件决策）。
 func (b *Bridge) Resolve(ctx context.Context, authorization, opaqueID string) (*pipproxy.FileResolution, error) {
+	return b.ResolveAt(ctx, authorization, opaqueID, "", 0)
+}
+
+func (b *Bridge) ResolveAt(ctx context.Context, authorization, opaqueID, filename string, offset int64) (*pipproxy.FileResolution, error) {
 	var data struct {
+		Stream    string `json:"stream"`
+		ChunkURL  string `json:"chunk_url"`
 		Filename  string `json:"filename"`
-		ObjectKey string `json:"object_key"`
+		CachedURL string `json:"cached_url"`
 		SourceURL string `json:"source_url"`
 		SHA256    string `json:"sha256"`
 		Cached    bool   `json:"cached"`
 	}
-	payload := map[string]string{"authorization": authorization, "opaque_id": opaqueID}
+	payload := map[string]any{"authorization": authorization, "opaque_id": opaqueID}
+	if filename != "" {
+		payload["filename"] = filename
+		payload["offset"] = offset
+	}
 	if err := b.callPOST(ctx, resolvePath, payload, &data); err != nil {
 		return nil, err
 	}
@@ -197,17 +225,21 @@ func (b *Bridge) Resolve(ctx context.Context, authorization, opaqueID string) (*
 		Filename:       data.Filename,
 		ExpectedSHA256: data.SHA256,
 	}
-	if data.Cached && data.ObjectKey != "" && b.cfg.ObjectBaseURL != "" {
-		target, err := url.Parse(b.cfg.ObjectBaseURL)
-		if err == nil && target.Scheme != "" && target.Host != "" {
-			// 路径拼接保持原始编码（对象键含 %2B 等必须原样保留）
-			target.Path = stringsTrimSuffix(target.Path, "/") + "/" + data.ObjectKey
+	if data.Stream != "" {
+		resolution.Stream = data.Stream
+		resolution.ChunkURL = data.ChunkURL
+		return resolution, nil
+	}
+	if data.Cached && data.CachedURL != "" {
+		// Panel 已生成短期只读 URL（预签名或本地票据代理）：直接跳转
+		target, err := url.Parse(data.CachedURL)
+		if err == nil && (target.Scheme == "http" || target.Scheme == "https") && target.Host != "" {
 			resolution.CachedTarget = target
 			resolution.DirectAllowed = true
 		}
 	}
 	if !resolution.DirectAllowed {
-		// 未命中或无对外对象基址：网关流式转发受控回源地址
+		// 未命中或预签名不可用：网关流式转发受控回源地址
 		if data.SourceURL == "" {
 			return nil, pipproxy.ErrUnavailable
 		}
@@ -240,12 +272,4 @@ func (b *Bridge) ResolveFile(ctx context.Context, authorization, opaqueID string
 		Filename: resolution.Filename,
 		Target:   target,
 	}, nil
-}
-
-// stringsTrimSuffix 避免为单个调用引入整个 strings 包别名的局部包装。
-func stringsTrimSuffix(s, suffix string) string {
-	for len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix {
-		return s[:len(s)-len(suffix)]
-	}
-	return s
 }

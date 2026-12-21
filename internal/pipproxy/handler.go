@@ -31,9 +31,12 @@ type PolicyProvider interface {
 
 // SessionPolicy 是一次授权会话的项目视图。
 type SessionPolicy struct {
-	SessionID    string
-	ProjectList  []string // 授权项目规范名（已按组过滤、排序由提供方保证）
-	GroupID      string
+	SessionID   string
+	ProjectList []string // 授权项目规范名（已按组过滤、排序由提供方保证）
+	GroupID     string
+	// GroupScoped 表示会话按源组全可见（未限定单项目）：项目页对组内
+	// 任意规范名放行（冷缓存首访新项目不因快照未产生被拒）。
+	GroupScoped bool
 }
 
 // FileTarget 是受控文件引用的解析结果。
@@ -46,6 +49,7 @@ type FileTarget struct {
 
 // ServerConfig 是 pip 入口服务配置（独立并发预算与超时）。
 type ServerConfig struct {
+	WaitPart func(context.Context, string)
 	BasePath string // 对外基址，如 /pip
 	Provider PolicyProvider
 	// Resolver 是文件取件决策提供方（T08；未接线时 /files/ 返回 404）。
@@ -113,7 +117,14 @@ func (s *Server) guard(next http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), s.cfg.RequestTimeout)
+		timeout := s.cfg.RequestTimeout
+		if strings.HasPrefix(r.URL.Path, s.cfg.BasePath+"/files/") {
+			timeout = s.transfer.RequestTimeout
+			if timeout <= 0 {
+				timeout = 30 * time.Minute
+			}
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
 		next(w, r.WithContext(ctx))
 	}

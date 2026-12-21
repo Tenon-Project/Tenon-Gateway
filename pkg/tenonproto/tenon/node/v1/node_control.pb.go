@@ -81,6 +81,7 @@ type TriggerAgentUpgradeRequest struct {
 	RequirementsSha256 string                 `protobuf:"bytes,9,opt,name=requirements_sha256,json=requirementsSha256,proto3" json:"requirements_sha256,omitempty"`
 	WheelhouseUrl      string                 `protobuf:"bytes,10,opt,name=wheelhouse_url,json=wheelhouseUrl,proto3" json:"wheelhouse_url,omitempty"`
 	WheelhouseSha256   string                 `protobuf:"bytes,11,opt,name=wheelhouse_sha256,json=wheelhouseSha256,proto3" json:"wheelhouse_sha256,omitempty"`
+	PipSessionToken    string                 `protobuf:"bytes,12,opt,name=pip_session_token,json=pipSessionToken,proto3" json:"pip_session_token,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -188,6 +189,13 @@ func (x *TriggerAgentUpgradeRequest) GetWheelhouseUrl() string {
 func (x *TriggerAgentUpgradeRequest) GetWheelhouseSha256() string {
 	if x != nil {
 		return x.WheelhouseSha256
+	}
+	return ""
+}
+
+func (x *TriggerAgentUpgradeRequest) GetPipSessionToken() string {
+	if x != nil {
+		return x.PipSessionToken
 	}
 	return ""
 }
@@ -539,7 +547,7 @@ const file_tenon_node_v1_node_control_proto_rawDesc = "" +
 	" tenon/node/v1/node_control.proto\x12\rtenon.node.v1\x1a\x1ctenon/common/v1/common.proto\x1a tenon/gateway/v1/lifecycle.proto\x1a\x1etenon/options/v1/options.proto\"Z\n" +
 	"\x15PushInitConfigRequest\x12A\n" +
 	"\vinit_config\x18\x01 \x01(\v2 .tenon.gateway.v1.NodeInitConfigR\n" +
-	"initConfig\"\xa8\x03\n" +
+	"initConfig\"\xd4\x03\n" +
 	"\x1aTriggerAgentUpgradeRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x18\n" +
@@ -555,7 +563,8 @@ const file_tenon_node_v1_node_control_proto_rawDesc = "" +
 	"\x13requirements_sha256\x18\t \x01(\tR\x12requirementsSha256\x12%\n" +
 	"\x0ewheelhouse_url\x18\n" +
 	" \x01(\tR\rwheelhouseUrl\x12+\n" +
-	"\x11wheelhouse_sha256\x18\v \x01(\tR\x10wheelhouseSha256\"\x84\x01\n" +
+	"\x11wheelhouse_sha256\x18\v \x01(\tR\x10wheelhouseSha256\x12*\n" +
+	"\x11pip_session_token\x18\f \x01(\tR\x0fpipSessionToken\"\x84\x01\n" +
 	"\x1bTriggerAgentUpgradeResponse\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x16\n" +

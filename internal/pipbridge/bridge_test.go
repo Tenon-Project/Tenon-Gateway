@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"tenon/gateway/internal/pipproxy"
 )
 
 // panelStub 模拟 Panel 内部桥三端点的最小行为。
@@ -16,7 +18,7 @@ type panelStub struct {
 	secret    string
 	responses map[string]map[string]any // path -> 固定 data
 	statuses  map[string]int            // path -> 覆盖状态码
-	seenAuths map[string][]string        // path -> 收到的 authorization
+	seenAuths map[string][]string       // path -> 收到的 authorization
 	bodies    []string                  // 已解析请求体（校验字段形态）
 }
 
@@ -67,18 +69,13 @@ func (p *panelStub) handler() http.Handler {
 }
 
 func newBridge(t *testing.T, panel *panelStub) *Bridge {
-	return newBridgeWithObjectBase(t, panel, "")
-}
-
-func newBridgeWithObjectBase(t *testing.T, panel *panelStub, objectBase string) *Bridge {
 	t.Helper()
 	ts := httptest.NewServer(panel.handler())
 	t.Cleanup(ts.Close)
 	return NewBridge(Config{
-		PanelURL:      ts.URL,
-		Secret:        panel.secret,
-		Client:        ts.Client(),
-		ObjectBaseURL: objectBase,
+		PanelURL: ts.URL,
+		Secret:   panel.secret,
+		Client:   ts.Client(),
 	})
 }
 
@@ -100,6 +97,20 @@ func TestAuthorizeSessionMapsPolicy(t *testing.T) {
 	}
 	if len(policy.ProjectList) != 2 || policy.ProjectList[0] != "numpy" {
 		t.Fatalf("unexpected project list %v", policy.ProjectList)
+	}
+}
+
+func TestMissingAuthorizationNeverCallsPanel(t *testing.T) {
+	panel := newPanelStub("test")
+	b := newBridge(t, panel)
+	if _, err := b.AuthorizeSession(context.Background(), " "); err != pipproxy.ErrUnauthorized {
+		t.Fatalf("empty authorization: %v", err)
+	}
+	if _, err := b.Resolve(context.Background(), "", "opaque"); err != pipproxy.ErrUnauthorized {
+		t.Fatalf("empty file authorization: %v", err)
+	}
+	if len(panel.bodies) != 0 {
+		t.Fatal("anonymous request forwarded")
 	}
 }
 
@@ -147,7 +158,7 @@ func TestProjectFilesReturnsEntries(t *testing.T) {
 				"hashes":          map[string]any{"sha256": "ab" + strings.Repeat("0", 62)},
 				"requires_python": ">=3.9",
 				"yanked":          false,
-				"yanked_reason":    "",
+				"yanked_reason":   "",
 			},
 		},
 	}
@@ -179,11 +190,11 @@ func TestResolveFileCachedDecision(t *testing.T) {
 	panel := newPanelStub("s3cret")
 	panel.responses["/api/package-proxy/internal/resolve-file"] = map[string]any{
 		"filename":   "demo-1.0-py3-none-any.whl",
-		"object_key": "pip/objects/demo/demo-1.0-py3-none-any.whl",
+		"cached_url": "https://objects.example/s3-ticket/pip/objects/demo/demo-1.0-py3-none-any.whl",
 		"sha256":     "cd" + strings.Repeat("0", 62),
 		"cached":     true,
 	}
-	bridge := newBridgeWithObjectBase(t, panel, "https://objects.example/s3-ticket")
+	bridge := newBridge(t, panel)
 
 	resolution, err := bridge.Resolve(context.Background(), "Bearer tok", "opaque123")
 	if err != nil {

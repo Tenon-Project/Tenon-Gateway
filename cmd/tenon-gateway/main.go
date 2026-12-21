@@ -18,9 +18,9 @@ import (
 	"tenon/gateway/internal/contract"
 	"tenon/gateway/internal/events"
 	"tenon/gateway/internal/internalrpc"
-	"tenon/gateway/internal/pki"
 	"tenon/gateway/internal/pipbridge"
 	"tenon/gateway/internal/pipproxy"
+	"tenon/gateway/internal/pki"
 	"tenon/gateway/internal/proxy"
 	"tenon/gateway/internal/telemetry"
 	"tenon/gateway/internal/tunnel"
@@ -137,15 +137,22 @@ func main() {
 	// 不影响既有节点控制通道）；策略视图全部经内部桥调 Panel。
 	pipSrv := pipproxy.NewServer(pipproxy.ServerConfig{
 		BasePath: cfg.PipBasePath,
+		WaitPart: func(ctx context.Context, channel string) {
+			sub := rdb.Subscribe(ctx, channel)
+			defer sub.Close()
+			select {
+			case <-ctx.Done():
+			case <-sub.Channel():
+			case <-time.After(2 * time.Second):
+			}
+		},
 		Provider: pipbridge.NewBridge(pipbridge.Config{
-			PanelURL:      cfg.PanelInternalURL,
-			Secret:        cfg.InternalSecret,
-			ObjectBaseURL: cfg.PipObjectBaseURL,
+			PanelURL: cfg.PanelInternalURL,
+			Secret:   cfg.InternalSecret,
 		}),
 		Resolver: pipbridge.NewBridge(pipbridge.Config{
-			PanelURL:      cfg.PanelInternalURL,
-			Secret:        cfg.InternalSecret,
-			ObjectBaseURL: cfg.PipObjectBaseURL,
+			PanelURL: cfg.PanelInternalURL,
+			Secret:   cfg.InternalSecret,
 		}),
 		ConcurrencyLimit: cfg.PipConcurrency,
 		RequestTimeout:   cfg.PipRequestTimeout,

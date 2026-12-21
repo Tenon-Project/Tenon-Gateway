@@ -71,14 +71,13 @@ type WSTicketCommandPolicy struct {
 
 // WSTerminalPreset mirrors Django's nested terminal config inside ws_ticket.
 type WSTerminalPreset struct {
-	Host              string                `json:"host"`
-	Port              uint32                `json:"port"`
-	Username          string                `json:"username"`
-	PasswordEncrypted string                `json:"password_encrypted"`
-	Cols              uint32                `json:"cols"`
-	Rows              uint32                `json:"rows"`
-	CommandPolicy     WSTicketCommandPolicy `json:"command_policy"`
-	IsSuperuser       bool                  `json:"is_superuser"`
+	Username      string                `json:"username"`
+	OsUser        string                `json:"os_user"`
+	Shell         string                `json:"shell"`
+	Cols          uint32                `json:"cols"`
+	Rows          uint32                `json:"rows"`
+	CommandPolicy WSTicketCommandPolicy `json:"command_policy"`
+	IsSuperuser   bool                  `json:"is_superuser"`
 }
 
 // WSTicket represents the JSON payload stored under sm:gw:ws_ticket:<ticket>.
@@ -95,7 +94,6 @@ type WSTicket struct {
 	ForbiddenCommands  []string          `json:"forbidden_commands"`
 	DisableCommandList string            `json:"disable_command_list"`
 	Strict             bool              `json:"strict"`
-	AllowPivot         bool              `json:"allow_pivot"`
 	Terminal           *WSTerminalPreset `json:"terminal,omitempty"`
 }
 
@@ -527,55 +525,53 @@ func waitForTerminalLogin(wsConn *websocket.Conn, ticket *WSTicket) (*nodev1.Ter
 }
 
 func buildTerminalCreateFrame(rawData json.RawMessage, ticket *WSTicket) (*nodev1.TerminalClientFrame, uint32, uint32, string) {
+	// 纯本地 PTY 终端：拒绝任何遗留 SSH / 跳板字段（host/port/password/allow_pivot）。
+	if len(rawData) > 0 {
+		var rawFields map[string]json.RawMessage
+		if err := json.Unmarshal(rawData, &rawFields); err == nil {
+			for _, forbidden := range []string{"host", "port", "password", "password_encrypted", "encrypted_password", "allow_pivot"} {
+				if val, exists := rawFields[forbidden]; exists {
+					trimmed := strings.TrimSpace(string(val))
+					if trimmed != "" && trimmed != "null" && trimmed != `""` && trimmed != "0" && trimmed != "false" {
+						return nil, 0, 0, "legacy SSH terminal fields are disabled (local PTY only)"
+					}
+				}
+			}
+		}
+	}
+
 	var p struct {
-		Index             string `json:"index"`
-		Host              string `json:"host"`
-		Port              uint32 `json:"port"`
-		Username          string `json:"username"`
-		PasswordEncrypted string `json:"password_encrypted"`
-		EncryptedPassword string `json:"encrypted_password"`
-		Cols              uint32 `json:"cols"`
-		Rows              uint32 `json:"rows"`
+		Index    string `json:"index"`
+		Username string `json:"username"`
+		OsUser   string `json:"os_user"`
+		Shell    string `json:"shell"`
+		Cols     uint32 `json:"cols"`
+		Rows     uint32 `json:"rows"`
 	}
 	if len(rawData) > 0 {
 		_ = json.Unmarshal(rawData, &p)
 	}
 
-	// 票据中的目标已在 Panel 完成 RBAC 与 SSRF 解析，浏览器不得覆盖。
-	host := ""
-	allowPivot := false
-	if ticket != nil && ticket.Terminal != nil && strings.TrimSpace(ticket.Terminal.Host) != "" {
-		host = strings.TrimSpace(ticket.Terminal.Host)
-		allowPivot = ticket.AllowPivot
-	} else {
-		host = strings.TrimSpace(p.Host)
-		if host == "" {
-			host = "127.0.0.1"
-		}
-	}
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" && !allowPivot {
-		return nil, 0, 0, "terminal pivot not permitted by ticket"
-	}
-
-	port := p.Port
-	if ticket != nil && ticket.Terminal != nil && ticket.Terminal.Port > 0 {
-		port = ticket.Terminal.Port
-	}
-	if port == 0 {
-		port = 22
-	}
-
-	username := p.Username
+	username := strings.TrimSpace(p.Username)
 	if username == "" && ticket != nil && ticket.Terminal != nil {
-		username = ticket.Terminal.Username
+		username = strings.TrimSpace(ticket.Terminal.Username)
 	}
 
-	pwd := p.PasswordEncrypted
-	if pwd == "" {
-		pwd = p.EncryptedPassword
+	// Ticket 中的 os_user 与 shell 具有权威性；仅在票据未指定时采纳浏览器载荷。
+	osUser := ""
+	if ticket != nil && ticket.Terminal != nil {
+		osUser = strings.TrimSpace(ticket.Terminal.OsUser)
 	}
-	if pwd == "" && ticket != nil && ticket.Terminal != nil {
-		pwd = ticket.Terminal.PasswordEncrypted
+	if osUser == "" {
+		osUser = strings.TrimSpace(p.OsUser)
+	}
+
+	shell := ""
+	if ticket != nil && ticket.Terminal != nil {
+		shell = strings.TrimSpace(ticket.Terminal.Shell)
+	}
+	if shell == "" {
+		shell = strings.TrimSpace(p.Shell)
 	}
 
 	cols := p.Cols
@@ -602,14 +598,12 @@ func buildTerminalCreateFrame(rawData json.RawMessage, ticket *WSTicket) (*nodev
 	frame := &nodev1.TerminalClientFrame{
 		Frame: &nodev1.TerminalClientFrame_CreateSession{
 			CreateSession: &nodev1.TerminalCreateSession{
-				Index:             idx,
-				Host:              host,
-				Port:              port,
-				Username:          username,
-				PasswordEncrypted: pwd,
-				Cols:              cols,
-				Rows:              rows,
-				AllowPivot:        allowPivot,
+				Index:    idx,
+				Username: username,
+				Cols:     cols,
+				Rows:     rows,
+				OsUser:   osUser,
+				Shell:    shell,
 			},
 		},
 	}
