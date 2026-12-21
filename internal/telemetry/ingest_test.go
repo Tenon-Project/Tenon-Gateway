@@ -20,6 +20,42 @@ import (
 	gatewayv1 "tenon/gateway/pkg/tenonproto/tenon/gateway/v1"
 )
 
+func TestBuildUsageSnapshotUsesNumericCoreIndexKeys(t *testing.T) {
+	snapshot := buildUsageSnapshot(
+		&gatewayv1.NodeUsageSample{
+			CpuUsage:    12.5,
+			MemoryTotal: 1000,
+			MemoryUsed:  250,
+			Loadavg_1M:  0.1,
+			Loadavg_5M:  0.2,
+			Loadavg_15M: 0.3,
+		},
+		[]*gatewayv1.CpuCoreSample{
+			{CoreIndex: 0, Usage: 11.1},
+			{CoreIndex: 3, Usage: 44.4},
+		},
+		nil,
+		nil,
+	)
+
+	raw, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	var doc struct {
+		CpuCore map[string]float64 `json:"cpu_core"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	if len(doc.CpuCore) != 2 || doc.CpuCore["0"] != 11.1 || doc.CpuCore["3"] != 44.4 {
+		t.Fatalf("expected numeric cpu_core keys, got %s", string(raw))
+	}
+	if _, exists := doc.CpuCore["CPU 0"]; exists {
+		t.Fatalf("unexpected legacy CPU label key in cpu_core: %s", string(raw))
+	}
+}
+
 func TestValidationRejectsInvalidSamples(t *testing.T) {
 	in := NewIngestor(Options{GatewayID: "gw-1"})
 	nodeUUID := "11111111-1111-1111-1111-111111111111"

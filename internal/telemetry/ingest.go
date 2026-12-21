@@ -661,7 +661,7 @@ func buildUsageSnapshot(
 ) map[string]any {
 	cpuCoreMap := make(map[string]float64, len(cores))
 	for _, c := range cores {
-		cpuCoreMap[fmt.Sprintf("CPU %d", c.CoreIndex)] = c.Usage
+		cpuCoreMap[strconv.Itoa(int(c.CoreIndex))] = c.Usage
 	}
 
 	var memPct float64
