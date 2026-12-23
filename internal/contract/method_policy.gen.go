@@ -1404,7 +1404,7 @@ var MethodPolicies = map[string]MethodPolicy{
 		Method:           "ProbeCapabilities",
 		Critical:         true,
 		PermissionCode:   "node.service.read",
-		SafeFlag:         "system_service_management",
+		SafeFlag:         "",
 		DefaultTimeoutMs: 15000,
 		AuditCategory:    "node.system_management",
 		ClientStreaming:  false,

@@ -1779,9 +1779,9 @@ const file_tenon_node_v1_system_management_proto_rawDesc = "" +
 	"error_code\x18\a \x01(\tR\terrorCode\x12\x18\n" +
 	"\amessage\x18\b \x01(\tR\amessage\x12\x1f\n" +
 	"\vduration_ms\x18\t \x01(\x04R\n" +
-	"durationMs2\xfb\x05\n" +
-	"\x17SystemManagementService\x12\xb7\x01\n" +
-	"\x11ProbeCapabilities\x12'.tenon.node.v1.ProbeCapabilitiesRequest\x1a(.tenon.node.v1.ProbeCapabilitiesResponse\"O\xca\xf3\x18K\b\x01\x12\x11node.service.read\x1a\x19system_service_management \x98u*\x16node.system_management\x12\xc5\x01\n" +
+	"durationMs2\xe0\x05\n" +
+	"\x17SystemManagementService\x12\x9c\x01\n" +
+	"\x11ProbeCapabilities\x12'.tenon.node.v1.ProbeCapabilitiesRequest\x1a(.tenon.node.v1.ProbeCapabilitiesResponse\"4\xca\xf3\x180\b\x01\x12\x11node.service.read \x98u*\x16node.system_management\x12\xc5\x01\n" +
 	"\x18ApplyManagementOperation\x12).tenon.node.v1.ManagementOperationRequest\x1a*.tenon.node.v1.ManagementOperationResponse\"R\xca\xf3\x18N\b\x01\x12\x13node.service.manage\x1a\x19system_service_management \xe0\xd4\x03*\x16node.system_management\x12\xac\x01\n" +
 	"\x10QuerySystemUsers\x12&.tenon.node.v1.QuerySystemUsersRequest\x1a'.tenon.node.v1.QuerySystemUsersResponse\"G\xca\xf3\x18C\b\x01\x12\x15node.system_user.view\x1a\x12system_user_manage \xb0\xea\x01*\x10node.system_user\x12\xae\x01\n" +
 	"\x10ManageSystemUser\x12&.tenon.node.v1.ManageSystemUserRequest\x1a'.tenon.node.v1.ManageSystemUserResponse\"I\xca\xf3\x18E\b\x01\x12\x17node.system_user.manage\x1a\x12system_user_manage \xe0\xd4\x03*\x10node.system_userB3Z1tenon/gateway/pkg/tenonproto/tenon/node/v1;nodev1b\x06proto3"
