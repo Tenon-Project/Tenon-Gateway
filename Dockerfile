@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 ARG BUILDPLATFORM=linux/amd64
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS builder
 
 WORKDIR /src
 

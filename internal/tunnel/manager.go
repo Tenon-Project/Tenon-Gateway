@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -630,6 +632,80 @@ func (m *Manager) RenewCertificate(ctx context.Context, req *gatewayv1.RenewCert
 	return parsed, nil
 }
 
+var reliableOutputHex = regexp.MustCompile("^[0-9a-f]+$")
+var reliableOutputHandle = regexp.MustCompile("^dispatch-[0-9a-f]{64}$")
+var reliableOutputUUID = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+// Reject plaintext (including unknown fields) before durable Redis publication.
+// AEAD authentication is performed only inside the Panel host, which owns the private key.
+func validReliableOutputEnvelope(payload string) bool {
+	if len(payload) == 0 || len(payload) > 150000 {
+		return false
+	}
+	decoder := json.NewDecoder(strings.NewReader(payload))
+	begin, err := decoder.Token()
+	if err != nil || begin != json.Delim('{') {
+		return false
+	}
+	raw := make(map[string]json.RawMessage, 10)
+	for decoder.More() {
+		keyValue, err := decoder.Token()
+		key, ok := keyValue.(string)
+		if err != nil || !ok || len(raw) >= 10 {
+			return false
+		}
+		if _, exists := raw[key]; exists {
+			return false
+		}
+		var value json.RawMessage
+		if decoder.Decode(&value) != nil {
+			return false
+		}
+		raw[key] = value
+	}
+	end, err := decoder.Token()
+	if err != nil || end != json.Delim('}') || len(raw) != 10 {
+		return false
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return false
+	}
+	fields := []string{"job_id", "request_id", "seq", "stream", "stream_offset", "version", "key_id", "ephemeral_public", "nonce", "ciphertext_b64"}
+	for _, k := range fields {
+		if _, ok := raw[k]; !ok {
+			return false
+		}
+	}
+	var version int
+	if json.Unmarshal(raw["version"], &version) != nil || version != 1 {
+		return false
+	}
+	for _, k := range []string{"seq", "stream_offset"} {
+		var value uint64
+		if string(raw[k]) == "null" || json.Unmarshal(raw[k], &value) != nil || value > (1<<53)-1 {
+			return false
+		}
+	}
+	var job, handle, stream string
+	if json.Unmarshal(raw["job_id"], &job) != nil || !reliableOutputUUID.MatchString(job) ||
+		json.Unmarshal(raw["request_id"], &handle) != nil || !reliableOutputHandle.MatchString(handle) ||
+		json.Unmarshal(raw["stream"], &stream) != nil || (stream != "stdout" && stream != "stderr") {
+		return false
+	}
+	for key, size := range map[string]int{"key_id": 64, "ephemeral_public": 64, "nonce": 24} {
+		var value string
+		if json.Unmarshal(raw[key], &value) != nil || len(value) != size || !reliableOutputHex.MatchString(value) {
+			return false
+		}
+	}
+	var encoded string
+	if json.Unmarshal(raw["ciphertext_b64"], &encoded) != nil || len(encoded) > 146700 {
+		return false
+	}
+	ciphertext, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	return err == nil && len(ciphertext) >= 17 && len(ciphertext) <= 110016 && base64.StdEncoding.EncodeToString(ciphertext) == encoded
+}
+
 // ReportEvent handles NodeAsyncEventService.ReportEvent after verifying node_uuid ownership.
 func (m *Manager) ReportEvent(ctx context.Context, req *gatewayv1.AsyncNodeEvent) (*commonv1.Ack, error) {
 	nodeUUID, ok := pki.NodeUUIDFromContext(ctx)
@@ -641,6 +717,11 @@ func (m *Manager) ReportEvent(ctx context.Context, req *gatewayv1.AsyncNodeEvent
 	}
 	if req.NodeUuid != "" && !strings.EqualFold(strings.TrimSpace(req.NodeUuid), nodeUUID) {
 		return nil, status.Error(codes.PermissionDenied, "node_uuid does not match client certificate")
+	}
+	if action := req.GetPluginNodeAction(); action != nil && strings.HasSuffix(strings.TrimSpace(action.Action), ":output_frame") {
+		if action.Action != strings.TrimSpace(action.Action) || !validReliableOutputEnvelope(action.PayloadJson) {
+			return nil, status.Error(codes.InvalidArgument, "invalid encrypted reliable output envelope")
+		}
 	}
 	reqCopy := proto.Clone(req).(*gatewayv1.AsyncNodeEvent)
 	reqCopy.NodeUuid = nodeUUID
