@@ -565,3 +565,61 @@ func readAll(t *testing.T, resp *http.Response) string {
 	}
 	return buf.String()
 }
+
+func TestProjectMetaCharactersRejectedAndConditionalHeadersOnly(t *testing.T) {
+	policy := newFakePolicy()
+	policy.sessions[bearer("s1")] = &SessionPolicy{SessionID: "s1", ProjectList: []string{"demo"}}
+	ts := newTestServer(t, policy)
+	client := ts.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	for _, name := range []string{"demo%3Fhidden", "demo%23hash", "demo%3Aport", "demo%2Fforeign", "demo%5Cpath"} {
+		req, _ := http.NewRequest("GET", ts.URL+"/pip/simple/"+name+"/", nil)
+		req.Header.Set("Authorization", bearer("s1"))
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusNotFound || res.Header.Get("Location") != "" {
+			t.Fatalf("metacharacter %s: %d", name, res.StatusCode)
+		}
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, denied := range []string{"Authorization", "Cookie", "X-Forwarded-For", "X-Arbitrary"} {
+			if r.Header.Get(denied) != "" {
+				t.Errorf("unexpected forwarded header %s", denied)
+			}
+		}
+		if r.Header.Get("Range") != "bytes=0-3" || r.Header.Get("If-None-Match") != "`etag`" ||
+			r.Header.Get("If-Modified-Since") != "Wed, 21 Oct 2015 07:28:00 GMT" {
+			t.Errorf("allowed headers lost: %v", r.Header)
+		}
+		w.Header().Set("Content-Range", "bytes 0-3/10")
+		w.Header().Set("Set-Cookie", "secret=must-not-leak")
+		w.Header().Set("X-Arbitrary", "must-not-leak")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("part"))
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	opaque := fileOpaqueID("demo", "x.whl")
+	resolver := &fakeResolver{sessions: map[string]bool{bearer("s1"): true},
+		resolutions: map[string]*FileResolution{opaque: {OpaqueID: opaque, Filename: "x.whl", UpstreamTarget: target}}}
+	resolved := newResolverTestServer(t, policy, resolver)
+	req, _ := http.NewRequest("GET", resolved.URL+"/pip/files/"+opaque+"/x.whl", nil)
+	for key, value := range map[string]string{"Authorization": bearer("s1"), "Range": "bytes=0-3",
+		"If-None-Match": "`etag`", "If-Modified-Since": "Wed, 21 Oct 2015 07:28:00 GMT",
+		"Cookie": "secret=fixture", "X-Forwarded-For": "fake", "X-Arbitrary": "fixture"} {
+		req.Header.Set(key, value)
+	}
+	res, err := resolved.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusPartialContent || readAll(t, res) != "part" ||
+		res.Header.Get("Set-Cookie") != "" || res.Header.Get("X-Arbitrary") != "" {
+		t.Fatalf("unexpected range result: %d %v", res.StatusCode, res.Header)
+	}
+}
