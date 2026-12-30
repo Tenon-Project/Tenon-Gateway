@@ -67,14 +67,57 @@ func (p *Publisher) PublishTelemetryFallback(ctx context.Context, table, nodeUUI
 	if p == nil || p.rdb == nil {
 		return "", errors.New("events publisher redis client is nil")
 	}
+	args, err := p.fallbackArgs(table, nodeUUID, payload)
+	if err != nil {
+		return "", err
+	}
+	return p.rdb.XAdd(ctx, args).Result()
+}
+
+type FallbackGroup struct {
+	Table, NodeUUID string
+	Rows            []any
+}
+
+func (p *Publisher) PublishFallbackGroups(ctx context.Context, groups []FallbackGroup) []error {
+	results := make([]error, len(groups))
+	for start := 0; start < len(groups); start += 64 {
+		end := min(start+64, len(groups))
+		if p == nil || p.rdb == nil {
+			for i := start; i < end; i++ {
+				results[i] = errors.New("fallback publisher unavailable")
+			}
+			continue
+		}
+		pipe := p.rdb.Pipeline()
+		cmds := make([]*redis.StringCmd, end-start)
+		for i, g := range groups[start:end] {
+			args, err := p.fallbackArgs(g.Table, g.NodeUUID, map[string]any{"table": g.Table, "node_uuid": g.NodeUUID, "rows": g.Rows})
+			if err != nil {
+				results[start+i] = err
+				continue
+			}
+			cmds[i] = pipe.XAdd(ctx, args)
+		}
+		_, _ = pipe.Exec(ctx)
+		for i, cmd := range cmds {
+			if cmd != nil {
+				results[start+i] = cmd.Err()
+			}
+		}
+	}
+	return results
+}
+
+func (p *Publisher) fallbackArgs(table, nodeUUID string, payload any) (*redis.XAddArgs, error) {
 	if table == "" {
-		return "", errors.New("table is required")
+		return nil, errors.New("table is required")
 	}
 	payloadStr, err := encodePayload(payload)
 	if err != nil {
-		return "", fmt.Errorf("encode telemetry fallback payload: %w", err)
+		return nil, fmt.Errorf("encode telemetry fallback payload: %w", err)
 	}
-	return p.rdb.XAdd(ctx, &redis.XAddArgs{
+	return &redis.XAddArgs{
 		Stream: StreamTelemetryFallback,
 		MaxLen: defaultFallbackMaxLen,
 		Approx: true,
@@ -85,7 +128,7 @@ func (p *Publisher) PublishTelemetryFallback(ctx context.Context, table, nodeUUI
 			"ts_ms":      time.Now().UnixMilli(),
 			"payload":    payloadStr,
 		},
-	}).Result()
+	}, nil
 }
 
 // MarshalProtoJSON converts a protobuf message into snake_case JSON bytes.

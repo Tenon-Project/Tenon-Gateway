@@ -211,6 +211,101 @@ func TestSevenTableTDengineWriteAndRedisUsageAndLiveHub(t *testing.T) {
 	}
 }
 
+func TestInFlightRowsKeepBudgetUntilFlushCompletes(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+	}))
+	defer server.Close()
+	in := NewIngestor(Options{TDengineURL: server.URL})
+	in.initialized = true
+	row := tdRow{table: "usage", nodeUUID: "node", sqlPart: "sample", fallback: 1}
+	if !in.enqueueRows([]tdRow{row}) {
+		t.Fatal("first admission failed")
+	}
+	done := make(chan error, 1)
+	go func() { done <- in.Flush(context.Background()) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("flush did not start")
+	}
+	in.bufMu.Lock()
+	held := in.pendingRows == 1 && in.pendingBytes > 0 && len(in.buffer) == 0
+	in.bufMu.Unlock()
+	accepted := in.enqueueRows(make([]tdRow, maxPendingRows))
+	close(release)
+	if err := <-done; err != nil || !held || accepted {
+		t.Fatalf("held=%v accepted=%v err=%v", held, accepted, err)
+	}
+	if in.pendingRows != 0 || in.pendingBytes != 0 {
+		t.Fatal("budget not released")
+	}
+	in.pendingBytes = maxPendingBytes
+	if in.enqueueRows([]tdRow{row}) {
+		t.Fatal("exceeded byte limit")
+	}
+}
+
+func TestFallbackSkipsCommittedChunks(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		code := 0
+		if calls > 1 {
+			code = 11
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": code, "desc": "test"})
+	}))
+	defer server.Close()
+	in := NewIngestor(Options{TDengineURL: server.URL, Events: events.NewPublisher(rdb, "gw")})
+	in.initialized = true
+	rows := make([]tdRow, maxSQLChunkRows+1)
+	for i := range rows {
+		rows[i] = tdRow{table: "usage", nodeUUID: "node", sqlPart: "sample", fallback: i}
+	}
+	ctx := context.Background()
+	if !in.enqueueRows(rows) || in.Flush(ctx) != nil {
+		t.Fatal("failed to flush")
+	}
+	items := rdb.XRange(ctx, events.StreamTelemetryFallback, "-", "+").Val()
+	if len(items) != 1 || !strings.Contains(items[0].Values["payload"].(string), `"rows":[200]`) {
+		t.Fatal("expected only uncommitted rows")
+	}
+}
+
+func TestPendingLimitAndPartialFallback(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+	in := NewIngestor(Options{Events: events.NewPublisher(rdb, "gw")})
+	if in.enqueueRows(make([]tdRow, maxPendingRows+1)) {
+		t.Fatal("accepted oversized batch")
+	}
+	if !in.enqueueRows([]tdRow{{table: "ok", nodeUUID: "node"}, {nodeUUID: "bad"}}) {
+		t.Fatal("rejected valid buffer size")
+	}
+	ctx := context.Background()
+	for i := 0; i < 4; i++ {
+		if in.Flush(ctx) == nil {
+			t.Fatal("missing group error")
+		}
+		if i < 3 && (in.pendingRows != 1 || in.buffer[0].nodeUUID != "bad") {
+			t.Fatal("expected only failed group to be retried")
+		}
+	}
+	if in.pendingRows != 0 || in.pendingBytes != 0 || rdb.XLen(ctx, events.StreamTelemetryFallback).Val() != 1 {
+		t.Fatal("incorrect retry accounting")
+	}
+}
+
 func TestTDengineDegradationAndFallbackStream(t *testing.T) {
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})

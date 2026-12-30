@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"regexp"
@@ -166,7 +167,14 @@ type Options struct {
 	HTTPClient       *http.Client
 }
 
+const (
+	maxPendingRows  = 50000
+	maxPendingBytes = 64 << 20
+)
+
 type tdRow struct {
+	bytes    int
+	retries  int
 	table    string
 	nodeUUID string
 	sqlPart  string
@@ -181,8 +189,10 @@ type Ingestor struct {
 	opts       Options
 	httpClient *http.Client
 
-	bufMu  sync.Mutex
-	buffer []tdRow
+	flushMu                   sync.Mutex
+	pendingRows, pendingBytes int
+	bufMu                     sync.Mutex
+	buffer                    []tdRow
 
 	initMu      sync.Mutex
 	initialized bool
@@ -200,6 +210,7 @@ func NewIngestor(opts Options) *Ingestor {
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = 500
 	}
+	opts.BatchSize = min(opts.BatchSize, maxPendingRows)
 	if opts.FlushInterval <= 0 {
 		opts.FlushInterval = time.Second
 	}
@@ -243,7 +254,11 @@ func (in *Ingestor) Start(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = in.Flush(flushCtx)
+			for attempt := 0; attempt < 4 && flushCtx.Err() == nil; attempt++ {
+				if in.Flush(flushCtx) == nil {
+					break
+				}
+			}
 			cancel()
 			return
 		case <-ticker.C:
@@ -280,7 +295,10 @@ func (in *Ingestor) PushTelemetry(stream grpc.ClientStreamingServer[gatewayv1.Te
 		if batch == nil {
 			continue
 		}
-		accepted := in.ProcessBatch(stream.Context(), nodeUUID, batch)
+		accepted, err := in.processBatch(stream.Context(), nodeUUID, batch)
+		if err != nil {
+			return err
+		}
 		if accepted > 0 {
 			lastSeq = batch.BatchSeq
 			acceptedTotal += accepted
@@ -291,8 +309,13 @@ func (in *Ingestor) PushTelemetry(stream grpc.ClientStreamingServer[gatewayv1.Te
 // ProcessBatch validates and ingests a single TelemetryBatch for the verified nodeUUID.
 // It returns the count of accepted valid samples.
 func (in *Ingestor) ProcessBatch(ctx context.Context, verifiedNodeUUID string, batch *gatewayv1.TelemetryBatch) uint64 {
+	count, _ := in.processBatch(ctx, verifiedNodeUUID, batch)
+	return count
+}
+
+func (in *Ingestor) processBatch(ctx context.Context, verifiedNodeUUID string, batch *gatewayv1.TelemetryBatch) (uint64, error) {
 	if batch == nil || !uuidRegex.MatchString(verifiedNodeUUID) {
-		return 0
+		return 0, nil
 	}
 	nodeUUID := strings.ToLower(verifiedNodeUUID)
 	in.totalBatches.Add(1)
@@ -384,8 +407,8 @@ func (in *Ingestor) ProcessBatch(ctx context.Context, verifiedNodeUUID string, b
 		accepted++
 	}
 
-	if len(rows) > 0 {
-		in.enqueueRows(rows)
+	if len(rows) > 0 && !in.enqueueRows(rows) {
+		return 0, status.Error(codes.ResourceExhausted, "telemetry buffer full")
 	}
 
 	if latestUsage != nil {
@@ -397,12 +420,37 @@ func (in *Ingestor) ProcessBatch(ctx context.Context, verifiedNodeUUID string, b
 		in.evaluateAlarms(ctx, nodeUUID, latestUsage, validNets)
 	}
 
-	return accepted
+	return accepted, nil
 }
 
-func (in *Ingestor) enqueueRows(rows []tdRow) {
+func (in *Ingestor) enqueueRows(rows []tdRow) bool {
+	in.bufMu.Lock()
+	full := in.pendingRows+len(rows) > maxPendingRows || in.pendingBytes >= maxPendingBytes
+	in.bufMu.Unlock()
+	if full {
+		return false
+	}
+	size := 0
+	for i, row := range rows {
+		data, err := json.Marshal(row.fallback)
+		if err != nil {
+			return false
+		}
+		rows[i].fallback = json.RawMessage(data)
+		rows[i].bytes = len(data) + len(row.sqlPart) + len(row.table) + len(row.nodeUUID)
+		size += rows[i].bytes
+		if size > maxPendingBytes {
+			return false
+		}
+	}
 	shouldSignal := false
 	in.bufMu.Lock()
+	if in.pendingRows+len(rows) > maxPendingRows || in.pendingBytes+size > maxPendingBytes {
+		in.bufMu.Unlock()
+		return false
+	}
+	in.pendingRows += len(rows)
+	in.pendingBytes += size
 	in.buffer = append(in.buffer, rows...)
 	if len(in.buffer) >= in.opts.BatchSize {
 		shouldSignal = true
@@ -415,10 +463,13 @@ func (in *Ingestor) enqueueRows(rows []tdRow) {
 		default:
 		}
 	}
+	return true
 }
 
 // Flush drains all buffered telemetry rows and writes them to TDengine or falls back to Redis Stream.
 func (in *Ingestor) Flush(ctx context.Context) error {
+	in.flushMu.Lock()
+	defer in.flushMu.Unlock()
 	in.bufMu.Lock()
 	if len(in.buffer) == 0 {
 		in.bufMu.Unlock()
@@ -428,17 +479,46 @@ func (in *Ingestor) Flush(ctx context.Context) error {
 	in.buffer = make([]tdRow, 0, in.opts.BatchSize)
 	in.bufMu.Unlock()
 
-	if in.shouldUseFallback(ctx) {
-		return in.writeFallback(ctx, batch)
-	}
-
-	if err := in.writeBatchToTDengine(ctx, batch); err != nil {
-		if isTDengineConnectionError(err) {
-			in.markDegraded(ctx)
+	var fresh, fallback []tdRow
+	for _, row := range batch {
+		if row.retries > 0 {
+			fallback = append(fallback, row)
+		} else {
+			fresh = append(fresh, row)
 		}
-		return in.writeFallback(ctx, batch)
 	}
-	return nil
+	if len(fresh) > 0 {
+		if in.shouldUseFallback(ctx) {
+			fallback = append(fallback, fresh...)
+		} else if written, err := in.writeBatchToTDengine(ctx, fresh); err != nil {
+			if isTDengineConnectionError(err) {
+				in.markDegraded(ctx)
+			}
+			fallback = append(fallback, fresh[written:]...)
+		}
+	}
+	retry, err := in.writeFallback(ctx, fallback)
+	in.bufMu.Lock()
+	for _, row := range batch {
+		in.pendingBytes -= row.bytes
+	}
+	in.pendingRows -= len(batch)
+	dropped := 0
+	for _, row := range retry {
+		if row.retries >= 3 {
+			dropped++
+			continue
+		}
+		row.retries++
+		in.buffer = append(in.buffer, row)
+		in.pendingRows++
+		in.pendingBytes += row.bytes
+	}
+	in.bufMu.Unlock()
+	if err != nil {
+		slog.Warn("telemetry fallback failed", "failed_rows", len(retry), "dropped_rows", dropped)
+	}
+	return err
 }
 
 func (in *Ingestor) shouldUseFallback(ctx context.Context) bool {
@@ -459,40 +539,39 @@ func (in *Ingestor) markDegraded(ctx context.Context) {
 	_ = in.opts.Redis.Set(ctx, RedisKeyTDengineDegraded, "1", in.opts.DegradedTTL).Err()
 }
 
-func (in *Ingestor) writeFallback(ctx context.Context, rows []tdRow) error {
-	if in.opts.Events == nil || len(rows) == 0 {
-		return nil
-	}
-	type groupKey struct {
-		table    string
-		nodeUUID string
-	}
-	grouped := make(map[groupKey][]any)
-	order := make([]groupKey, 0)
-	for _, r := range rows {
-		k := groupKey{table: r.table, nodeUUID: r.nodeUUID}
-		if _, exists := grouped[k]; !exists {
-			order = append(order, k)
+func (in *Ingestor) writeFallback(ctx context.Context, rows []tdRow) ([]tdRow, error) {
+	type key struct{ table, node string }
+	indices := make(map[key]int)
+	var groups []events.FallbackGroup
+	var members [][]tdRow
+	for _, row := range rows {
+		k := key{row.table, row.nodeUUID}
+		i, ok := indices[k]
+		if !ok || len(groups[i].Rows) >= 500 {
+			i = len(groups)
+			indices[k] = i
+			groups = append(groups, events.FallbackGroup{Table: k.table, NodeUUID: k.node})
+			members = append(members, nil)
 		}
-		grouped[k] = append(grouped[k], r.fallback)
+		groups[i].Rows = append(groups[i].Rows, row.fallback)
+		members[i] = append(members[i], row)
 	}
-
-	var firstErr error
-	for _, k := range order {
-		if _, err := in.opts.Events.PublishTelemetryFallback(ctx, k.table, k.nodeUUID, map[string]any{
-			"table":     k.table,
-			"node_uuid": k.nodeUUID,
-			"rows":      grouped[k],
-		}); err != nil && firstErr == nil {
-			firstErr = err
+	var failed []tdRow
+	var first error
+	for i, err := range in.opts.Events.PublishFallbackGroups(ctx, groups) {
+		if err != nil {
+			if first == nil {
+				first = err
+			}
+			failed = append(failed, members[i]...)
 		}
 	}
-	return firstErr
+	return failed, first
 }
 
-func (in *Ingestor) writeBatchToTDengine(ctx context.Context, rows []tdRow) error {
+func (in *Ingestor) writeBatchToTDengine(ctx context.Context, rows []tdRow) (int, error) {
 	if err := in.ensureInitialized(ctx); err != nil {
-		return err
+		return 0, err
 	}
 	for i := 0; i < len(rows); i += maxSQLChunkRows {
 		end := i + maxSQLChunkRows
@@ -513,10 +592,10 @@ func (in *Ingestor) writeBatchToTDengine(ctx context.Context, rows []tdRow) erro
 				in.initialized = false
 				in.initMu.Unlock()
 			}
-			return err
+			return i, err
 		}
 	}
-	return nil
+	return len(rows), nil
 }
 
 func (in *Ingestor) ensureInitialized(ctx context.Context) error {
