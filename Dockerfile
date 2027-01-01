@@ -1,6 +1,5 @@
 # syntax=docker/dockerfile:1
 
-ARG BUILDPLATFORM=linux/amd64
 FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS builder
 
 WORKDIR /src
@@ -12,8 +11,8 @@ RUN go mod download
 
 COPY . .
 
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+ARG TARGETOS
+ARG TARGETARCH
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w" -o /out/tenon-gateway ./cmd/tenon-gateway && \

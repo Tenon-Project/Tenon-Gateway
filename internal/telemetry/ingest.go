@@ -1,6 +1,15 @@
+// Package telemetry 节点遥测摄入与实时分发。
+//
+// 接收节点经 mTLS 客户端流上报的遥测批次：逐样本校验后构造 TDengine 七表
+// 写入行，按 BatchSize / FlushInterval 微批写入；TDengine 未配置或连接失败
+// 时标记降级（Redis tdengine_degraded，TTL DegradedTTL），数据经事件发布落
+// 主库降级表。实时快照经 Redis 线性化点核验归属后写入最新值缓存，并经
+// LiveHub 与 sm:gw:live:* 频道广播给 Panel；同时驱动节点告警的边沿触发
+// 状态机（连续越限计数 + 延迟窗口）。
 package telemetry
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -30,11 +39,16 @@ import (
 	gatewayv1 "tenon/gateway/pkg/tenonproto/tenon/gateway/v1"
 )
 
+// Redis 键与批量写入参数：NodeUsageData_ 为与 Panel 侧共享的历史前缀，
+// sm:gw:* 为网关自有命名空间（归属路由 / 跨网关实时频道 / 快照代际证明），
+// tdengine_degraded 为 TDengine 降级标记，sm:node:alarm_rule 为节点告警规则。
 const (
-	RedisKeyNodeUsagePrefix  = "NodeUsageData_"
-	RedisKeyTDengineDegraded = "tdengine_degraded"
-	RedisKeyAlarmRulePrefix  = "sm:node:alarm_rule:"
-	RedisChannelLivePrefix   = "sm:gw:live:"
+	RedisKeyNodeUsagePrefix           = "NodeUsageData_"
+	RedisKeyNodeUsageGenerationPrefix = "sm:gw:usage-generation:"
+	redisKeyRoutePrefix               = "sm:gw:route:"
+	RedisKeyTDengineDegraded          = "tdengine_degraded"
+	RedisKeyAlarmRulePrefix           = "sm:node:alarm_rule:"
+	RedisChannelLivePrefix            = "sm:gw:live:"
 
 	nodeUsageRedisTTL = 300 * time.Second
 	alarmRuleCacheTTL = 15 * time.Second
@@ -47,20 +61,45 @@ var (
 	pluginIdentifierRegex = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.\-]{0,127}$`)
 )
 
-// LiveHub delivers real-time usage snapshots to local /ws/node/live/<uuid>/ subscribers.
+// 快照、代际证明与实时发布共享同一个 Redis 线性化点：脚本先核验路由记录中
+// 的归属三元组（gateway_id / conn_epoch / owner_token），不符返回 0；快照
+// 非空时原子完成最新值写入、代际证明发布与实时帧广播。
+var ownedSnapshotScript = redis.NewScript(`
+if redis.call('HGET', KEYS[1], 'gateway_id') ~= ARGV[1]
+  or redis.call('HGET', KEYS[1], 'conn_epoch') ~= ARGV[2]
+  or redis.call('HGET', KEYS[1], 'owner_token') ~= ARGV[3] then
+ return 0
+end
+if ARGV[4] ~= '' then
+ redis.call('SET', KEYS[2], ARGV[4], 'PX', ARGV[7])
+ redis.call('SET', KEYS[3], ARGV[5], 'PX', ARGV[7])
+ redis.call('PUBLISH', KEYS[4], ARGV[6])
+end
+return 1
+`)
+
+// streamOwnerKey 是归属绑定在 context 中的键。
+type streamOwnerKey struct{}
+
+// streamOwner 是遥测归属绑定（网关 ID、连接纪元、归属令牌），由 tunnel 在
+// 流建立时解析；Redis 线性化点据此核验当前网关仍持有该节点的归属。
+type streamOwner struct{ gatewayID, connEpoch, ownerToken string }
+
+// LiveHub 向本地 /ws/node/live/<uuid>/ 订阅者投递实时用量快照帧。
 type LiveHub struct {
 	mu          sync.RWMutex
 	subscribers map[string]map[chan []byte]struct{}
 }
 
-// NewLiveHub creates an in-memory pubsub hub for live node telemetry frames.
+// NewLiveHub 创建节点实时遥测帧的内存发布订阅中心。
 func NewLiveHub() *LiveHub {
 	return &LiveHub{
 		subscribers: make(map[string]map[chan []byte]struct{}),
 	}
 }
 
-// Subscribe registers a buffered receiver channel for nodeUUID.
+// Subscribe 为 nodeUUID 注册一个带缓冲（64 帧）的接收通道。
+// 返回的 cancel 幂等：移除订阅、关闭通道并清理空集合，可重复调用。
 func (h *LiveHub) Subscribe(nodeUUID string) (<-chan []byte, func()) {
 	norm := strings.ToLower(strings.TrimSpace(nodeUUID))
 	ch := make(chan []byte, 64)
@@ -90,7 +129,8 @@ func (h *LiveHub) Subscribe(nodeUUID string) (<-chan []byte, func()) {
 	return ch, cancel
 }
 
-// Publish sends a payload to all local subscribers for nodeUUID without blocking.
+// Publish 将 payload 非阻塞地发送给 nodeUUID 的全部本地订阅者；
+// 订阅者缓冲已满时直接丢弃该帧（实时帧允许丢失，不阻塞摄入路径）。
 func (h *LiveHub) Publish(nodeUUID string, payload []byte) {
 	norm := strings.ToLower(strings.TrimSpace(nodeUUID))
 	h.mu.RLock()
@@ -108,9 +148,9 @@ func (h *LiveHub) Publish(nodeUUID string, payload []byte) {
 	h.mu.RUnlock()
 }
 
-// PublishEventFrame marshals {"action": action, "data": data}, delivers it to local
-// /ws/node/live/<node_uuid>/ subscribers, and publishes the cross-gateway envelope to
-// sm:gw:live:<node_uuid> when rdb is non-nil.
+// PublishEventFrame 将 {"action": action, "data": data} 组帧后：先投递给本地
+// /ws/node/live/<node_uuid>/ 订阅者；rdb 非 nil 时再封装跨网关信封（含来源
+// 网关 ID）发布到 sm:gw:live:<node_uuid>，供其他网关的 wsbridge 转发。
 func (h *LiveHub) PublishEventFrame(ctx context.Context, rdb redis.Cmdable, gatewayID, nodeUUID, action string, data any) {
 	norm := strings.ToLower(strings.TrimSpace(nodeUUID))
 	if norm == "" || action == "" {
@@ -137,7 +177,8 @@ func (h *LiveHub) PublishEventFrame(ctx context.Context, rdb redis.Cmdable, gate
 	}
 }
 
-// PublishPresence pushes node:online or node:offline frames to local and cross-gateway live subscribers.
+// PublishPresence 向本地与跨网关实时订阅者推送 node:online / node:offline
+// 帧（节点上下线由 tunnel 的 presence 回调触发）。
 func (h *LiveHub) PublishPresence(ctx context.Context, rdb redis.Cmdable, gatewayID, nodeUUID string, online bool) {
 	action := "node:offline"
 	if online {
@@ -150,7 +191,10 @@ func (h *LiveHub) PublishPresence(ctx context.Context, rdb redis.Cmdable, gatewa
 	})
 }
 
-// Options configures the telemetry Ingestor.
+// Options 配置遥测 Ingestor。TDengineURL 留空即不启用 TDengine（数据固定
+// 走降级路径）；BatchSize / FlushInterval 控制微批节奏；DegradedTTL 是降级
+// 标记的存活时间；ResolveOwner 经 tunnel 解析当前流的遥测归属（网关 ID、
+// 连接纪元、归属令牌），缺失时实时快照无法经线性化点发布。
 type Options struct {
 	GatewayID        string
 	TDengineURL      string
@@ -165,13 +209,32 @@ type Options struct {
 	Events           *events.Publisher
 	LiveHub          *LiveHub
 	HTTPClient       *http.Client
+	ResolveOwner     func(context.Context) (gatewayID, connEpoch, ownerToken string, err error)
 }
 
 const (
-	maxPendingRows  = 50000
-	maxPendingBytes = 64 << 20
+	maxPendingRows             = 50000
+	maxPendingBytes            = 64 << 20
+	maxRejectedRealtimeBatches = 4096
+	rejectedRealtimeTTL        = 5 * time.Minute
 )
 
+// realtimeBatchKey 是实时批次的去重标识（节点 + 批次序号 + 发送时刻）。
+type realtimeBatchKey struct {
+	nodeUUID string
+	seq      uint64
+	sentAt   int64
+}
+
+// rejectedRealtimeBatch 是被历史缓冲拒绝的实时批次记录（含拒绝时刻，
+// 用于 TTL 淘汰）。
+type rejectedRealtimeBatch struct {
+	key realtimeBatchKey
+	at  time.Time
+}
+
+// tdRow 是待写入的一行遥测：sqlPart 为 TDengine 自动建子表的 INSERT 片段，
+// fallback 为降级路径的原始行数据，bytes / retries 用于缓冲计量与重试计数。
 type tdRow struct {
 	bytes    int
 	retries  int
@@ -181,8 +244,8 @@ type tdRow struct {
 	fallback any
 }
 
-// Ingestor implements NodeTelemetryServiceServer with validation, Redis caching,
-// live pushing, 7-table TDengine micro-batch writes, degradation fallback, and edge alarm transitions.
+// Ingestor 实现 NodeTelemetryServiceServer：逐样本校验、Redis 最新值缓存、
+// 实时推送、七表 TDengine 微批写入、降级回退与边沿触发告警。
 type Ingestor struct {
 	gatewayv1.UnimplementedNodeTelemetryServiceServer
 
@@ -197,15 +260,24 @@ type Ingestor struct {
 	initMu      sync.Mutex
 	initialized bool
 
+	realtimeStripes [256]sync.Mutex
+	realtimeMu      sync.Mutex
+	recentRejected  map[realtimeBatchKey]*list.Element
+	rejectedOrder   list.List
+
 	alarmMu     sync.Mutex
 	alarmStates map[string]*nodeAlarmState
 	ruleCache   map[string]cachedAlarmRule
+
+	historyDrops       [6]atomic.Uint64
+	historyDropLastLog time.Time // guarded by flushMu
 
 	totalBatches atomic.Uint64
 	flushSignal  chan struct{}
 }
 
-// NewIngestor initializes a telemetry Ingestor.
+// NewIngestor 构造遥测 Ingestor；零值选项回落生产默认（批 500 行、
+// 1s 刷写间隔、300s 降级 TTL、tenon 库、180 天保留、10s HTTP 超时）。
 func NewIngestor(opts Options) *Ingestor {
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = 500
@@ -231,21 +303,23 @@ func NewIngestor(opts Options) *Ingestor {
 		hc = &http.Client{Timeout: 10 * time.Second}
 	}
 	return &Ingestor{
-		opts:        opts,
-		httpClient:  hc,
-		buffer:      make([]tdRow, 0, opts.BatchSize),
-		alarmStates: make(map[string]*nodeAlarmState),
-		ruleCache:   make(map[string]cachedAlarmRule),
-		flushSignal: make(chan struct{}, 1),
+		opts:           opts,
+		httpClient:     hc,
+		buffer:         make([]tdRow, 0, opts.BatchSize),
+		alarmStates:    make(map[string]*nodeAlarmState),
+		recentRejected: make(map[realtimeBatchKey]*list.Element),
+		ruleCache:      make(map[string]cachedAlarmRule),
+		flushSignal:    make(chan struct{}, 1),
 	}
 }
 
-// TotalBatches returns the cumulative telemetry batches processed.
+// TotalBatches 返回进程累计处理的遥测批次数。
 func (in *Ingestor) TotalBatches() uint64 {
 	return in.totalBatches.Load()
 }
 
-// Start runs the background micro-batch flusher until ctx is cancelled, then performs a final flush.
+// Start 运行后台微批刷写循环直至 ctx 取消；退出前在独立 5s 预算内最多
+// 重试 4 次做最终刷写，尽量不丢已接收数据。
 func (in *Ingestor) Start(ctx context.Context) {
 	ticker := time.NewTicker(in.opts.FlushInterval)
 	defer ticker.Stop()
@@ -269,13 +343,26 @@ func (in *Ingestor) Start(ctx context.Context) {
 	}
 }
 
-// PushTelemetry handles the client-streaming RPC NodeTelemetryService.PushTelemetry.
+// PushTelemetry 处理客户端流 RPC NodeTelemetryService.PushTelemetry：
+// 要求已验证的节点 SPIFFE 证书与完整归属绑定（ResolveOwner），逐批校验
+// 入库；流正常结束时回执最后被接受的批次序号与样本总数。
 func (in *Ingestor) PushTelemetry(stream grpc.ClientStreamingServer[gatewayv1.TelemetryBatch, gatewayv1.TelemetryAck]) error {
 	nodeUUID, ok := pki.NodeUUIDFromContext(stream.Context())
 	if !ok {
 		return status.Error(codes.Unauthenticated, "missing verified client SPIFFE certificate")
 	}
 
+	if in.opts.ResolveOwner == nil {
+		return status.Error(codes.FailedPrecondition, "telemetry owner binding unavailable")
+	}
+	gatewayID, connEpoch, ownerToken, err := in.opts.ResolveOwner(stream.Context())
+	if err != nil {
+		return err
+	}
+	if gatewayID == "" || connEpoch == "" || ownerToken == "" {
+		return status.Error(codes.FailedPrecondition, "telemetry owner binding incomplete")
+	}
+	ctx := context.WithValue(stream.Context(), streamOwnerKey{}, streamOwner{gatewayID, connEpoch, ownerToken})
 	var lastSeq uint64
 	var acceptedTotal uint64
 
@@ -295,7 +382,7 @@ func (in *Ingestor) PushTelemetry(stream grpc.ClientStreamingServer[gatewayv1.Te
 		if batch == nil {
 			continue
 		}
-		accepted, err := in.processBatch(stream.Context(), nodeUUID, batch)
+		accepted, err := in.processBatch(ctx, nodeUUID, batch)
 		if err != nil {
 			return err
 		}
@@ -306,8 +393,8 @@ func (in *Ingestor) PushTelemetry(stream grpc.ClientStreamingServer[gatewayv1.Te
 	}
 }
 
-// ProcessBatch validates and ingests a single TelemetryBatch for the verified nodeUUID.
-// It returns the count of accepted valid samples.
+// ProcessBatch 校验并摄入单个 TelemetryBatch（nodeUUID 须为已验证值），
+// 返回被接受的合法样本数；供内部 RPC 与测试直接调用。
 func (in *Ingestor) ProcessBatch(ctx context.Context, verifiedNodeUUID string, batch *gatewayv1.TelemetryBatch) uint64 {
 	count, _ := in.processBatch(ctx, verifiedNodeUUID, batch)
 	return count
@@ -407,22 +494,74 @@ func (in *Ingestor) processBatch(ctx context.Context, verifiedNodeUUID string, b
 		accepted++
 	}
 
-	if len(rows) > 0 && !in.enqueueRows(rows) {
-		return 0, status.Error(codes.ResourceExhausted, "telemetry buffer full")
+	// 按节点哈希分条带加锁：同一节点的实时状态迁移与重试计量在本网关上串行化
+	stripe := sha1.Sum([]byte(nodeUUID))
+	in.realtimeStripes[stripe[0]].Lock()
+	defer in.realtimeStripes[stripe[0]].Unlock()
+	realtime := (latestUsage != nil || len(validNets) > 0) && in.claimRealtimeBatch(nodeUUID, batch, false)
+	var snapshot map[string]any
+	if realtime && latestUsage != nil {
+		snapshot = buildUsageSnapshot(latestUsage, validCores, validNets, validAccs)
 	}
-
-	if latestUsage != nil {
-		snapshot := buildUsageSnapshot(latestUsage, validCores, validNets, validAccs)
+	owner, bound := ctx.Value(streamOwnerKey{}).(streamOwner)
+	if bound {
+		if err := in.publishOwnedUsage(ctx, nodeUUID, owner, snapshot); err != nil {
+			return 0, err
+		}
+	} else if in.opts.ResolveOwner != nil {
+		return 0, status.Error(codes.FailedPrecondition, "telemetry owner binding unavailable")
+	} else if snapshot != nil {
 		in.publishUsageSnapshot(ctx, nodeUUID, snapshot)
 	}
-
-	if latestUsage != nil || len(validNets) > 0 {
+	historyRejected := len(rows) > 0 && !in.enqueueRows(rows)
+	if historyRejected && realtime {
+		in.claimRealtimeBatch(nodeUUID, batch, true)
+	}
+	if realtime {
 		in.evaluateAlarms(ctx, nodeUUID, latestUsage, validNets)
 	}
-
+	if historyRejected {
+		return 0, status.Error(codes.ResourceExhausted, "telemetry buffer full")
+	}
 	return accepted, nil
 }
 
+// claimRealtimeBatch 判定本批次是否参与实时迁移与告警评估。历史缓冲拒绝
+// 的批次不得把同一测量重复计为连续越限，故仅记录最近被拒批次标识（TTL
+// 5 分钟、上限 4096 条）；健康遥测不产生重放缓存开销。
+func (in *Ingestor) claimRealtimeBatch(nodeUUID string, batch *gatewayv1.TelemetryBatch, historyRejected bool) bool {
+	if batch.BatchSeq == 0 || batch.SentAtMs <= 0 {
+		return true
+	}
+	key := realtimeBatchKey{nodeUUID, batch.BatchSeq, batch.SentAtMs}
+	now := time.Now()
+	in.realtimeMu.Lock()
+	defer in.realtimeMu.Unlock()
+	for e := in.rejectedOrder.Front(); e != nil; e = in.rejectedOrder.Front() {
+		v := e.Value.(rejectedRealtimeBatch)
+		if now.Sub(v.at) < rejectedRealtimeTTL {
+			break
+		}
+		delete(in.recentRejected, v.key)
+		in.rejectedOrder.Remove(e)
+	}
+	if _, exists := in.recentRejected[key]; exists {
+		return false
+	}
+	if historyRejected {
+		if in.rejectedOrder.Len() >= maxRejectedRealtimeBatches {
+			e := in.rejectedOrder.Front()
+			delete(in.recentRejected, e.Value.(rejectedRealtimeBatch).key)
+			in.rejectedOrder.Remove(e)
+		}
+		in.recentRejected[key] = in.rejectedOrder.PushBack(rejectedRealtimeBatch{key, now})
+	}
+	return true
+}
+
+// enqueueRows 将行追加进待写缓冲；超过行数（50000）或字节（64MiB）上限
+// 时拒绝并返回 false，由调用方以 ResourceExhausted 反馈节点。缓冲达到
+// BatchSize 时向 flushSignal 发信号（非阻塞）提前触发刷写。
 func (in *Ingestor) enqueueRows(rows []tdRow) bool {
 	in.bufMu.Lock()
 	full := in.pendingRows+len(rows) > maxPendingRows || in.pendingBytes >= maxPendingBytes
@@ -466,7 +605,74 @@ func (in *Ingestor) enqueueRows(rows []tdRow) bool {
 	return true
 }
 
-// Flush drains all buffered telemetry rows and writes them to TDengine or falls back to Redis Stream.
+// historicalFamilies 是宿主配置模式下的六个历史遥测族（降级丢弃计数口径）。
+var historicalFamilies = [...]string{"node_usage", "cpu_core", "network", "accelerator", "accelerator_process", "disk_health"}
+
+// historyFamilyIndex 返回超级表名对应的历史族下标；非历史族返回 -1。
+func historyFamilyIndex(table string) int {
+	switch table {
+	case "st_node_usage":
+		return 0
+	case "st_node_cpu_core":
+		return 1
+	case "st_node_network":
+		return 2
+	case "st_node_accelerator":
+		return 3
+	case "st_node_accelerator_process":
+		return 4
+	case "st_node_disk_health":
+		return 5
+	default:
+		return -1
+	}
+}
+
+// HistoryDropCounts 返回进程生命周期内被有意丢弃的节点历史行数（按族）。
+// 插件指标与未配置模式回退不计入。
+func (in *Ingestor) HistoryDropCounts() map[string]uint64 {
+	counts := make(map[string]uint64)
+	for idx, family := range historicalFamilies {
+		if count := in.historyDrops[idx].Load(); count > 0 {
+			counts[family] = count
+		}
+	}
+	return counts
+}
+
+// discardUnavailableHistory 在 flushMu 下运行，对齐宿主六个配置模式历史族：
+// TDengine 不可用时丢弃并计数；插件指标、未知未来表与未配置模式的回退流
+// 保持不变。丢弃日志按分钟节流。
+func (in *Ingestor) discardUnavailableHistory(rows []tdRow) []tdRow {
+	if len(rows) == 0 || strings.TrimSpace(in.opts.TDengineURL) == "" {
+		return rows
+	}
+	remaining := rows[:0]
+	var discarded [len(historicalFamilies)]uint64
+	for _, row := range rows {
+		if idx := historyFamilyIndex(row.table); idx >= 0 {
+			discarded[idx]++
+			continue
+		}
+		remaining = append(remaining, row)
+	}
+	anyDropped := false
+	for idx, count := range discarded {
+		if count != 0 {
+			in.historyDrops[idx].Add(count)
+			anyDropped = true
+		}
+	}
+	now := time.Now()
+	if anyDropped && (in.historyDropLastLog.IsZero() || now.Sub(in.historyDropLastLog) >= time.Minute) {
+		in.historyDropLastLog = now
+		slog.Warn("TDengine unavailable: node history discarded", "process_history_drop_counts", in.HistoryDropCounts())
+	}
+	return remaining
+}
+
+// Flush 排空缓冲行。配置模式下不可用的节点历史被计数丢弃；插件指标与
+// 未配置模式保留回退。刷写失败且重试未满 3 次的行回填缓冲等待下一轮。
 func (in *Ingestor) Flush(ctx context.Context) error {
 	in.flushMu.Lock()
 	defer in.flushMu.Unlock()
@@ -497,6 +703,7 @@ func (in *Ingestor) Flush(ctx context.Context) error {
 			fallback = append(fallback, fresh[written:]...)
 		}
 	}
+	fallback = in.discardUnavailableHistory(fallback)
 	retry, err := in.writeFallback(ctx, fallback)
 	in.bufMu.Lock()
 	for _, row := range batch {
@@ -521,6 +728,8 @@ func (in *Ingestor) Flush(ctx context.Context) error {
 	return err
 }
 
+// shouldUseFallback 判断当前是否走降级路径：TDengine 未配置（URL 空）恒
+// 降级；已配置时以 Redis 降级标记为准（无 Redis 时不降级，避免误判）。
 func (in *Ingestor) shouldUseFallback(ctx context.Context) bool {
 	if strings.TrimSpace(in.opts.TDengineURL) == "" {
 		return true
@@ -532,6 +741,7 @@ func (in *Ingestor) shouldUseFallback(ctx context.Context) bool {
 	return err == nil && val != "" && val != "0" && !strings.EqualFold(val, "false")
 }
 
+// markDegraded 写入带 TTL 的降级标记；TTL 过期后下次刷写重新探测 TDengine。
 func (in *Ingestor) markDegraded(ctx context.Context) {
 	if in.opts.Redis == nil {
 		return
@@ -539,6 +749,8 @@ func (in *Ingestor) markDegraded(ctx context.Context) {
 	_ = in.opts.Redis.Set(ctx, RedisKeyTDengineDegraded, "1", in.opts.DegradedTTL).Err()
 }
 
+// writeFallback 按表+节点分组（单组至多 500 行）经事件发布写入主库降级表；
+// 发布失败的行作为 retry 返回，由 Flush 回填缓冲重试。
 func (in *Ingestor) writeFallback(ctx context.Context, rows []tdRow) ([]tdRow, error) {
 	type key struct{ table, node string }
 	indices := make(map[key]int)
@@ -569,6 +781,9 @@ func (in *Ingestor) writeFallback(ctx context.Context, rows []tdRow) ([]tdRow, e
 	return failed, first
 }
 
+// writeBatchToTDengine 按 maxSQLChunkRows（200 行）分段拼接自动建子表
+// INSERT 并执行；返回成功写入的行数，未写入部分由调用方转入降级路径。
+// schema 丢失类错误会复位初始化标记，下次写入前重建库表。
 func (in *Ingestor) writeBatchToTDengine(ctx context.Context, rows []tdRow) (int, error) {
 	if err := in.ensureInitialized(ctx); err != nil {
 		return 0, err
@@ -598,6 +813,8 @@ func (in *Ingestor) writeBatchToTDengine(ctx context.Context, rows []tdRow) (int
 	return len(rows), nil
 }
 
+// ensureInitialized 幂等创建数据库（KEEP 保留期）与七张超级表；
+// initialized 标记避免每批重复执行 DDL。
 func (in *Ingestor) ensureInitialized(ctx context.Context) error {
 	in.initMu.Lock()
 	defer in.initMu.Unlock()
@@ -620,11 +837,13 @@ func (in *Ingestor) ensureInitialized(ctx context.Context) error {
 	return nil
 }
 
+// tdRestResp 是 TDengine REST API 的统一响应包络（code 非 0 即业务错误）。
 type tdRestResp struct {
 	Code int    `json:"code"`
 	Desc string `json:"desc"`
 }
 
+// tdConnectionErr 包装连接类错误（网络故障、5xx），是降级判定的依据。
 type tdConnectionErr struct {
 	err error
 }
@@ -632,6 +851,7 @@ type tdConnectionErr struct {
 func (e *tdConnectionErr) Error() string { return e.err.Error() }
 func (e *tdConnectionErr) Unwrap() error { return e.err }
 
+// tdQueryErr 是 TDengine 返回的业务错误（HTTP 非 2xx 或响应 code 非 0）。
 type tdQueryErr struct {
 	code int
 	desc string
@@ -641,6 +861,8 @@ func (e *tdQueryErr) Error() string {
 	return fmt.Sprintf("tdengine error code=%d desc=%s", e.code, e.desc)
 }
 
+// isTDengineConnectionError 识别连接类错误（连接失败、拒绝、重置、超时、
+// 网络不可达、code 11），命中即触发降级标记。
 func isTDengineConnectionError(err error) bool {
 	var connErr *tdConnectionErr
 	if errors.As(err, &connErr) {
@@ -667,6 +889,7 @@ func isTDengineConnectionError(err error) bool {
 	return false
 }
 
+// isSchemaLostError 识别库缺失/建库中类错误，触发重新初始化。
 func isSchemaLostError(err error) bool {
 	if err == nil {
 		return false
@@ -685,6 +908,8 @@ func isSchemaLostError(err error) bool {
 	return false
 }
 
+// execTDengineSQL 经 REST API（/rest/sql）执行 SQL：5xx 归为连接错误，
+// 非 2xx 或响应 code 非 0 归为查询错误；响应体限读 1MiB。
 func (in *Ingestor) execTDengineSQL(ctx context.Context, db, sqlStmt string) error {
 	endpoint := strings.TrimRight(in.opts.TDengineURL, "/") + "/rest/sql"
 	if db != "" {
@@ -721,6 +946,44 @@ func (in *Ingestor) execTDengineSQL(ctx context.Context, db, sqlStmt string) err
 	return nil
 }
 
+// publishOwnedUsage 在 Redis 线性化点核验归属后原子写入最新值快照、代际
+// 证明（含令牌与快照摘要）并广播实时帧；归属校验失败返回 FailedPrecondition，
+// 要求节点重新握手。redis_only 信封保证新旧网关间同频道顺序。
+func (in *Ingestor) publishOwnedUsage(ctx context.Context, nodeUUID string, owner streamOwner, snapshot map[string]any) error {
+	if in.opts.Redis == nil {
+		return status.Error(codes.Unavailable, "telemetry route directory unavailable")
+	}
+	var raw, proof, envelope []byte
+	if snapshot != nil {
+		var err error
+		raw, err = json.Marshal(snapshot)
+		if err != nil {
+			return status.Error(codes.Internal, "marshal realtime snapshot")
+		}
+		digest := sha256.Sum256([]byte(owner.ownerToken))
+		snapshotDigest := sha256.Sum256(raw)
+		proof, _ = json.Marshal(map[string]string{
+			"gateway_id":         owner.gatewayID,
+			"conn_epoch":         owner.connEpoch,
+			"owner_token_sha256": hex.EncodeToString(digest[:]),
+			"snapshot_sha256":    hex.EncodeToString(snapshotDigest[:]),
+		})
+		frame, _ := json.Marshal(map[string]any{"action": "node:update_usage_data", "data": json.RawMessage(raw)})
+		envelope, _ = json.Marshal(map[string]any{"origin_gateway_id": owner.gatewayID, "redis_only": true, "frame": json.RawMessage(frame)})
+	}
+	keys := []string{redisKeyRoutePrefix + nodeUUID, RedisKeyNodeUsagePrefix + nodeUUID, RedisKeyNodeUsageGenerationPrefix + nodeUUID, RedisChannelLivePrefix + nodeUUID}
+	result, err := ownedSnapshotScript.Run(ctx, in.opts.Redis, keys, owner.gatewayID, owner.connEpoch, owner.ownerToken, string(raw), string(proof), string(envelope), nodeUsageRedisTTL.Milliseconds()).Int()
+	if err != nil {
+		return status.Error(codes.Unavailable, "telemetry route directory unavailable")
+	}
+	if result != 1 {
+		return status.Error(codes.FailedPrecondition, "telemetry route ownership lost; re-handshake required")
+	}
+	return nil
+}
+
+// publishUsageSnapshot 是无归属绑定路径（内部 RPC / 测试）的快照发布：
+// 写最新值缓存并经 LiveHub 广播。
 func (in *Ingestor) publishUsageSnapshot(ctx context.Context, nodeUUID string, snapshot map[string]any) {
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
@@ -732,6 +995,9 @@ func (in *Ingestor) publishUsageSnapshot(ctx context.Context, nodeUUID string, s
 	in.opts.LiveHub.PublishEventFrame(ctx, in.opts.Redis, in.opts.GatewayID, nodeUUID, "node:update_usage_data", json.RawMessage(raw))
 }
 
+// buildUsageSnapshot 组装实时快照结构（CPU/内存/磁盘 IO/分区/网络/负载/
+// 加速器），字段形状与 Panel 侧 node:update_usage_data 消费契约一致；
+// 加速器可选字段仅在上报存在时出现。
 func buildUsageSnapshot(
 	u *gatewayv1.NodeUsageSample,
 	cores []*gatewayv1.CpuCoreSample,
@@ -827,7 +1093,7 @@ func buildUsageSnapshot(
 	}
 }
 
-// --- Validation ---
+// --- 校验 ---
 
 func isFinite(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0)
@@ -923,6 +1189,8 @@ func validatePluginMetricSample(s *gatewayv1.PluginMetricSample) bool {
 	return true
 }
 
+// validPluginText 校验插件指标文本字段：非空、限长且不含 NUL/换行（防
+// 注入与日志污染）。
 func validPluginText(raw string, maxLen int) bool {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > maxLen {
@@ -931,8 +1199,10 @@ func validPluginText(raw string, maxLen int) bool {
 	return !strings.ContainsAny(trimmed, "\x00\r\n")
 }
 
-// --- TDengine 7-Table Schema & SQL Builders ---
+// --- TDengine 七表 Schema 与 SQL 构造 ---
 
+// stableDDLs 返回七张超级表的幂等 DDL（IF NOT EXISTS），与 Panel 侧
+// tdengine schema 保持一致；进程级加速器进程表单独 KEEP 7d。
 func stableDDLs() []string {
 	return []string{
 		"CREATE STABLE IF NOT EXISTS st_node_usage (ts TIMESTAMP, cpu_usage BIGINT, memory_used BIGINT, swap_used BIGINT, disk_io_read BIGINT, disk_io_write BIGINT, loadavg_1m DOUBLE, loadavg_5m DOUBLE, loadavg_15m DOUBLE) TAGS (node_uuid NCHAR(36))",
@@ -945,6 +1215,9 @@ func stableDDLs() []string {
 	}
 }
 
+// buildNodeUsageRow 等 build*Row 系列将样本转为 tdRow：sqlPart 为自动建
+// 子表的 INSERT 片段（TAG 值经转义与列宽截断），fallback 为降级路径的行
+// 数据（可选字段以 nullable* 置 nil）。
 func buildNodeUsageRow(nodeUUID string, ts int64, s *gatewayv1.NodeUsageSample) tdRow {
 	uuidSafe := strings.ReplaceAll(nodeUUID, "-", "_")
 	subtable := "d_node_usage_" + uuidSafe
@@ -1138,6 +1411,7 @@ func buildPluginMetricRow(nodeUUID string, ts int64, s *gatewayv1.PluginMetricSa
 	}
 }
 
+// resolveTs 返回样本时间戳；未上报时回落批次默认时间。
 func resolveTs(tsMs, defaultTs int64) int64 {
 	if tsMs > 0 {
 		return tsMs
@@ -1145,6 +1419,8 @@ func resolveTs(tsMs, defaultTs int64) int64 {
 	return defaultTs
 }
 
+// resolveAcceleratorID 返回加速器稳定标识：优先上报值，缺失时以
+// vendor_type_index 合成。
 func resolveAcceleratorID(s *gatewayv1.AcceleratorSample) string {
 	if strings.TrimSpace(s.AcceleratorId) != "" {
 		return strings.TrimSpace(s.AcceleratorId)
@@ -1160,6 +1436,8 @@ func resolveAcceleratorID(s *gatewayv1.AcceleratorSample) string {
 	return fmt.Sprintf("%s_%s_%d", vendor, kind, s.DeviceIndex)
 }
 
+// networkSubtableName 生成网卡子表名：UUID 安全化 + 端口名清洗 + 端口名
+// 摘要后缀（防同名碰撞与超长）。
 func networkSubtableName(nodeUUID, portName string) string {
 	uuidSafe := strings.ReplaceAll(nodeUUID, "-", "_")
 	sum := sha256.Sum256([]byte(portName))
@@ -1167,6 +1445,8 @@ func networkSubtableName(nodeUUID, portName string) string {
 	return fmt.Sprintf("d_node_network_%s_%s_%s", uuidSafe, networkPortIdentifier(portName), digest)
 }
 
+// networkPortIdentifier 将端口名清洗为子表名安全片段（字母数字下划线，
+// 限长 40，空值回落 unknown）。
 func networkPortIdentifier(portName string) string {
 	replaced := strings.NewReplacer(".", "_", "-", "_", " ", "_").Replace(portName)
 	if len(replaced) > 40 {
@@ -1187,6 +1467,7 @@ func networkPortIdentifier(portName string) string {
 	return out
 }
 
+// acceleratorSubtableName 生成加速器子表名（标识清洗 + 摘要后缀防碰撞）。
 func acceleratorSubtableName(nodeUUID, accID string) string {
 	uuidSafe := strings.ReplaceAll(nodeUUID, "-", "_")
 	sum := sha256.Sum256([]byte(accID))
@@ -1194,6 +1475,8 @@ func acceleratorSubtableName(nodeUUID, accID string) string {
 	return fmt.Sprintf("d_node_accelerator_%s_%s_%s", uuidSafe, safeIdentifier(accID, 60), digest)
 }
 
+// perProcessGPUSubtableName 生成按进程加速器采样子表名：pid + 进程启动
+// 时间参与摘要，保证同一 PID 重启后落入新子表。
 func perProcessGPUSubtableName(nodeUUID, accID string, pid int32, startNs int64) string {
 	uuidSafe := safeIdentifier(strings.ReplaceAll(nodeUUID, "-", "_"), 48)
 	accSafe := safeIdentifier(accID, 40)
@@ -1203,6 +1486,7 @@ func perProcessGPUSubtableName(nodeUUID, accID string, pid int32, startNs int64)
 	return fmt.Sprintf("d_node_accelerator_process_%s_%s_%d_%s", uuidSafe, accSafe, pid, digest)
 }
 
+// diskHealthSubtableName 生成磁盘健康子表名（设备指纹清洗 + 摘要后缀）。
 func diskHealthSubtableName(nodeUUID, fp string) string {
 	uuidSafe := strings.ReplaceAll(nodeUUID, "-", "_")
 	var b strings.Builder
@@ -1225,6 +1509,8 @@ func diskHealthSubtableName(nodeUUID, fp string) string {
 	return fmt.Sprintf("d_node_disk_health_%s_%s_%s", uuidSafe, safe, digest)
 }
 
+// pluginMetricSubtableName 生成插件指标子表名：插件 ID 安全化 + 四元组
+// （插件/项目/流/实体）摘要，避免标签值进入表名。
 func pluginMetricSubtableName(pluginID, projectID, streamName, entityID string) string {
 	pluginSafe := safeIdentifier(pluginID, 32)
 	raw := fmt.Sprintf("%s:%s:%s:%s", pluginID, projectID, streamName, entityID)
@@ -1233,6 +1519,8 @@ func pluginMetricSubtableName(pluginID, projectID, streamName, entityID string) 
 	return fmt.Sprintf("d_plugin_metric_%s_%s", pluginSafe, digest)
 }
 
+// safeIdentifier 将任意值清洗为 TDengine 子表名安全片段（字母数字，
+// 限长，空值回落 unknown）。
 func safeIdentifier(val string, maxLen int) string {
 	var b strings.Builder
 	for _, r := range val {
@@ -1252,10 +1540,12 @@ func safeIdentifier(val string, maxLen int) string {
 	return out
 }
 
+// escapeTD 转义 SQL 字符串字面量中的单引号（TDengine 双写转义）。
 func escapeTD(v string) string {
 	return strings.ReplaceAll(v, "'", "''")
 }
 
+// truncate 按字节长度截断以匹配 TDengine 列宽。
 func truncate(v string, maxLen int) string {
 	if len(v) <= maxLen {
 		return v
@@ -1263,6 +1553,7 @@ func truncate(v string, maxLen int) string {
 	return v[:maxLen]
 }
 
+// fmtFloat 格式化浮点数；NaN/Inf 输出 NULL（TDengine 不接受非法浮点字面量）。
 func fmtFloat(v float64) string {
 	if !isFinite(v) {
 		return "NULL"
@@ -1270,6 +1561,7 @@ func fmtFloat(v float64) string {
 	return strconv.FormatFloat(v, 'f', -1, 64)
 }
 
+// optFloat 可选浮点列：未上报或非有限值输出 NULL。
 func optFloat(present bool, v float64) string {
 	if !present || !isFinite(v) {
 		return "NULL"
@@ -1277,6 +1569,7 @@ func optFloat(present bool, v float64) string {
 	return strconv.FormatFloat(v, 'f', -1, 64)
 }
 
+// optUint64 可选无符号整型列：未上报输出 NULL。
 func optUint64(present bool, v uint64) string {
 	if !present {
 		return "NULL"
@@ -1284,6 +1577,7 @@ func optUint64(present bool, v uint64) string {
 	return strconv.FormatUint(v, 10)
 }
 
+// optInt32 可选 32 位整型列：未上报输出 NULL。
 func optInt32(present bool, v int32) string {
 	if !present {
 		return "NULL"
@@ -1291,6 +1585,7 @@ func optInt32(present bool, v int32) string {
 	return strconv.FormatInt(int64(v), 10)
 }
 
+// optInt64 可选 64 位整型列：未上报输出 NULL。
 func optInt64(present bool, v int64) string {
 	if !present {
 		return "NULL"
@@ -1298,6 +1593,7 @@ func optInt64(present bool, v int64) string {
 	return strconv.FormatInt(v, 10)
 }
 
+// nullableFloat 降级行浮点字段：未上报或非有限值置 nil（JSON null）。
 func nullableFloat(present bool, v float64) any {
 	if !present || !isFinite(v) {
 		return nil
@@ -1305,6 +1601,7 @@ func nullableFloat(present bool, v float64) any {
 	return v
 }
 
+// nullableUint 降级行无符号整型字段：未上报置 nil。
 func nullableUint(present bool, v uint64) any {
 	if !present {
 		return nil
@@ -1312,6 +1609,7 @@ func nullableUint(present bool, v uint64) any {
 	return v
 }
 
+// nullableInt32 降级行 32 位整型字段：未上报置 nil。
 func nullableInt32(present bool, v int32) any {
 	if !present {
 		return nil
@@ -1319,6 +1617,7 @@ func nullableInt32(present bool, v int32) any {
 	return v
 }
 
+// nullableInt64 降级行 64 位整型字段：未上报置 nil。
 func nullableInt64(present bool, v int64) any {
 	if !present {
 		return nil
@@ -1326,8 +1625,10 @@ func nullableInt64(present bool, v int64) any {
 	return v
 }
 
-// --- Edge-Triggered Alarm State Machine ---
+// --- 边沿触发告警状态机 ---
 
+// AlarmRule 是节点告警规则（存于 Redis sm:node:alarm_rule:<uuid>，
+// 网关侧缓存 15s）；各通道独立开关与阈值。
 type AlarmRule struct {
 	Enable               bool             `json:"enable"`
 	DelaySeconds         int              `json:"delay_seconds"`
@@ -1339,17 +1640,22 @@ type AlarmRule struct {
 	Disk                 []DiskAlarmRule  `json:"disk"`
 }
 
+// ThresholdRule 是单指标阈值规则（如 CPU 使用率百分比）。
 type ThresholdRule struct {
 	Enable    bool    `json:"enable"`
 	Threshold float64 `json:"threshold"`
 }
 
+// MemoryRule 是内存告警规则：阈值为使用百分比；MemoryTotal 为节点未上报
+// 总内存时的回落基数。
 type MemoryRule struct {
 	Enable      bool    `json:"enable"`
 	Threshold   float64 `json:"threshold"`
 	MemoryTotal uint64  `json:"memory_total"`
 }
 
+// NetworkAlarmRule 是网卡流量告警规则：阈值带单位（KiB/s ~ TiB/s，
+// 经 networkRateToBytes 换算）；评估对象为 _all 聚合样本。
 type NetworkAlarmRule struct {
 	Enable            bool    `json:"enable"`
 	SendThreshold     float64 `json:"send_threshold"`
@@ -1358,27 +1664,36 @@ type NetworkAlarmRule struct {
 	RecvThresholdUnit string  `json:"receive_threshold_unit"`
 }
 
+// DiskAlarmRule 是磁盘分区告警规则：按设备名匹配分区；Enable 为 nil 时
+// 视为启用（兼容旧规则格式）。
 type DiskAlarmRule struct {
 	Device    string  `json:"device"`
 	Enable    *bool   `json:"enable,omitempty"`
 	Threshold float64 `json:"threshold"`
 }
 
+// cachedAlarmRule 是告警规则的本地缓存条目（含拉取时刻，TTL 15s）。
 type cachedAlarmRule struct {
 	rule      *AlarmRule
 	fetchedAt time.Time
 }
 
+// channelAlarmState 是单告警通道的边沿状态：连续越限计数、首次越限时刻
+// 与当前是否处于告警态。
 type channelAlarmState struct {
 	breachCount   int
 	firstBreachAt time.Time
 	alerting      bool
 }
 
+// nodeAlarmState 是单节点全部告警通道的状态集合。
 type nodeAlarmState struct {
 	channels map[string]*channelAlarmState
 }
 
+// evaluateAlarms 对实时批次执行边沿触发评估：连续越限计数达到阈值且满足
+// 延迟窗口才进入告警态，回落即恢复；状态迁移经 node.alarm.transition 事件
+// 发布（仅迁移时发布，不逐批重复）。
 func (in *Ingestor) evaluateAlarms(ctx context.Context, nodeUUID string, usage *gatewayv1.NodeUsageSample, nets []*gatewayv1.NetworkSample) {
 	rule := in.loadAlarmRule(ctx, nodeUUID)
 	if rule == nil || !rule.Enable {
@@ -1551,6 +1866,8 @@ func (in *Ingestor) evaluateAlarms(ctx context.Context, nodeUUID string, usage *
 	}
 }
 
+// loadAlarmRule 从 Redis 读取节点告警规则，本地缓存 15s（含空结果缓存，
+// 避免无规则节点逐批打 Redis）。
 func (in *Ingestor) loadAlarmRule(ctx context.Context, nodeUUID string) *AlarmRule {
 	if in.opts.Redis == nil {
 		return nil
@@ -1578,6 +1895,8 @@ func (in *Ingestor) loadAlarmRule(ctx context.Context, nodeUUID string) *AlarmRu
 	return parsed
 }
 
+// networkRateToBytes 将带单位的流量阈值换算为字节速率；非正阈值返回 0
+// （视为未启用）。
 func networkRateToBytes(value float64, unit string) float64 {
 	if value <= 0 {
 		return 0

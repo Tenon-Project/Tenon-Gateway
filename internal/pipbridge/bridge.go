@@ -199,6 +199,8 @@ func (b *Bridge) Resolve(ctx context.Context, authorization, opaqueID string) (*
 	return b.ResolveAt(ctx, authorization, opaqueID, "", 0)
 }
 
+// ResolveAt 是 Resolve 的扩展形态：可附带文件名与偏移量做断点续传取件，
+// 返回流式/缓存直跳/受控回源三种取件决策之一。
 func (b *Bridge) ResolveAt(ctx context.Context, authorization, opaqueID, filename string, offset int64) (*pipproxy.FileResolution, error) {
 	var data struct {
 		Stream    string `json:"stream"`

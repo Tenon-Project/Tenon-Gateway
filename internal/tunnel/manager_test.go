@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
 	"tenon/gateway/internal/events"
@@ -43,7 +44,7 @@ type tunnelPKI struct {
 	serverCrt tls.Certificate
 }
 
-func makeTunnelPKI(t *testing.T) *tunnelPKI {
+func makeTunnelPKI(t *testing.T, extraLocalDNS ...string) *tunnelPKI {
 	t.Helper()
 	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	caTmpl := &x509.Certificate{
@@ -65,7 +66,7 @@ func makeTunnelPKI(t *testing.T) *tunnelPKI {
 	srvTmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: "tenon-gateway"},
-		DNSNames:     []string{"localhost"},
+		DNSNames:     append([]string{"localhost"}, extraLocalDNS...),
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(24 * time.Hour),
@@ -340,9 +341,13 @@ func TestDualTunnelLifecycleReverseBindAndCRLRevoke(t *testing.T) {
 		t.Fatal("expected Redis route for nodeA to be deleted on disconnect")
 	}
 
-	// Verify compare-and-delete does NOT delete a newer epoch
-	_ = rdb.HSet(ctx, RedisKeyRoutePrefix+nodeA, "conn_epoch", "newer-epoch").Err()
-	mgr.cleanupRouteAndPublishOffline(ctx, &NodeSession{NodeUUID: nodeA, ConnEpoch: connEpoch}, "stale")
+	// Verify compare-and-delete (ReleaseRoute) requires matching gateway_id, conn_epoch, and owner_token
+	_ = rdb.HSet(ctx, RedisKeyRoutePrefix+nodeA,
+		"gateway_id", "gw-test",
+		"conn_epoch", "newer-epoch",
+		"owner_token", "newer-token",
+	).Err()
+	mgr.cleanupRouteAndPublishOffline(ctx, &NodeSession{NodeUUID: nodeA, ConnEpoch: connEpoch, OwnerToken: "old-token"}, "stale")
 	if gotEpoch, _ := rdb.HGet(ctx, RedisKeyRoutePrefix+nodeA, "conn_epoch").Result(); gotEpoch != "newer-epoch" {
 		t.Fatalf("expected newer-epoch to remain untouched, got %q", gotEpoch)
 	}
@@ -353,6 +358,93 @@ func TestDualTunnelLifecycleReverseBindAndCRLRevoke(t *testing.T) {
 	presenceMu.Unlock()
 	if len(gotPresence) != 2 || gotPresence[0] != (presenceEvent{nodeUUID: nodeA, online: true}) || gotPresence[1] != (presenceEvent{nodeUUID: nodeA, online: false}) {
 		t.Fatalf("unexpected OnPresenceChange sequence: %+v", gotPresence)
+	}
+}
+
+func TestRouteOwnershipCASRefreshAndNoRecreateAfterRedisLoss(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+
+	ctx := context.Background()
+	mgrA := NewManager(Options{
+		GatewayID:             "gateway-a",
+		InternalAdvertiseAddr: "127.0.0.1:9443",
+		RouteTTL:              60 * time.Second,
+		Redis:                 rdb,
+	})
+	mgrB := NewManager(Options{
+		GatewayID:             "gateway-b",
+		InternalAdvertiseAddr: "127.0.0.1:9444",
+		RouteTTL:              60 * time.Second,
+		Redis:                 rdb,
+	})
+
+	nodeID := "33333333-3333-3333-3333-333333333333"
+	sessA := &NodeSession{
+		NodeUUID:      nodeID,
+		ConnEpoch:     "epoch-a-1",
+		OwnerToken:    "tok-a-1",
+		ConnectedAtMs: 1000,
+	}
+	sessA.lastHeartbeat.Store(1000)
+
+	// Both A and B observe priorOwner == "" at connection establishment; A finishes Handshake first.
+	claimedA, err := mgrA.ClaimRoute(ctx, sessA, "")
+	if err != nil || !claimedA {
+		t.Fatalf("expected gateway-a ClaimRoute to succeed: claimed=%v err=%v", claimedA, err)
+	}
+
+	// B attempts to claim with stale observed priorOwner == "" -> MUST lose CAS without overwriting A!
+	sessBStale := &NodeSession{
+		NodeUUID:      nodeID,
+		ConnEpoch:     "epoch-b-racing",
+		OwnerToken:    "tok-b-racing",
+		ConnectedAtMs: 1005,
+	}
+	claimedBStale, err := mgrB.ClaimRoute(ctx, sessBStale, "")
+	if err != nil || claimedBStale {
+		t.Fatalf("expected racing gateway-b ClaimRoute with stale priorOwner to fail: claimed=%v err=%v", claimedBStale, err)
+	}
+
+	owner, ok, err := mgrA.LookupRouteOwner(ctx, nodeID)
+	if err != nil || !ok || owner.GatewayID != "gateway-a" || owner.OwnerToken != "tok-a-1" {
+		t.Fatalf("expected gateway-a ownership preserved, got %+v ok=%v err=%v", owner, ok, err)
+	}
+
+	// Valid reconnect on B observes "tok-a-1" -> succeeds and transitions ownership to B.
+	sessBNew := &NodeSession{
+		NodeUUID:      nodeID,
+		ConnEpoch:     "epoch-b-2",
+		OwnerToken:    "tok-b-2",
+		ConnectedAtMs: 2000,
+	}
+	sessBNew.lastHeartbeat.Store(2000)
+	claimedBNew, err := mgrB.ClaimRoute(ctx, sessBNew, "tok-a-1")
+	if err != nil || !claimedBNew {
+		t.Fatalf("expected gateway-b ClaimRoute with observed tok-a-1 to succeed: claimed=%v err=%v", claimedBNew, err)
+	}
+
+	// Delayed heartbeat or release from A MUST NOT overwrite or delete B's new ownership (R06/R08).
+	if refreshedOld, _ := mgrA.RefreshRoute(ctx, sessA, 2500); refreshedOld {
+		t.Fatal("stale gateway-a RefreshRoute must not overwrite gateway-b ownership")
+	}
+	if releasedOld, _ := mgrA.ReleaseRoute(ctx, nodeID, "gateway-a", sessA.ConnEpoch, sessA.OwnerToken); releasedOld {
+		t.Fatal("stale gateway-a ReleaseRoute must not delete gateway-b ownership")
+	}
+
+	// B's own heartbeat refreshes cleanly while key exists.
+	if refreshedB, err := mgrB.RefreshRoute(ctx, sessBNew, 3000); err != nil || !refreshedB {
+		t.Fatalf("expected gateway-b RefreshRoute to succeed: refreshed=%v err=%v", refreshedB, err)
+	}
+
+	// Simulate Redis restart / data loss: old heartbeat MUST NOT recreate missing ownership record!
+	mr.FlushAll()
+	if refreshedAfterFlush, _ := mgrB.RefreshRoute(ctx, sessBNew, 4000); refreshedAfterFlush {
+		t.Fatal("RefreshRoute must fail after Redis flush instead of recreating ghost ownership")
+	}
+	if _, exists, _ := mgrB.LookupRouteOwner(ctx, nodeID); exists {
+		t.Fatal("Redis route key must remain absent until a fresh Handshake occurs")
 	}
 }
 
@@ -389,3 +481,27 @@ func (l *singleConnListener) Addr() net.Addr {
 }
 
 var _ = commonv1.Ack{}
+
+func TestTelemetryOwnerRequiresMatchingVerifiedUplink(t *testing.T) {
+	m := NewManager(Options{GatewayID: "gw"})
+	node := "22222222-2222-2222-2222-222222222222"
+	m.sessions[node] = &NodeSession{NodeUUID: node, ConnEpoch: "epoch", OwnerToken: "private", UplinkConnID: "current"}
+	for _, id := range []string{"", "old"} {
+		ctx := peer.NewContext(context.Background(), &peer.Peer{AuthInfo: pki.NodeAuthInfo{NodeUUID: node, ConnID: id}})
+		if _, _, _, err := m.ResolveTelemetryOwner(ctx); status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("stale or missing conn accepted: %q %v", id, err)
+		}
+	}
+	if _, _, _, err := m.ResolveTelemetryOwner(context.Background()); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("unverified context accepted: %v", err)
+	}
+	ctx := peer.NewContext(context.Background(), &peer.Peer{AuthInfo: pki.NodeAuthInfo{NodeUUID: node, ConnID: "current"}})
+	gw, epoch, token, err := m.ResolveTelemetryOwner(ctx)
+	if err != nil || gw != "gw" || epoch != "epoch" || token != "private" {
+		t.Fatalf("valid owner not resolved: %v", err)
+	}
+	m.sessions[node] = &NodeSession{NodeUUID: node, ConnEpoch: "new", OwnerToken: "newprivate", UplinkConnID: "new"}
+	if _, _, _, err := m.ResolveTelemetryOwner(ctx); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("old uplink resolved new owner: %v", err)
+	}
+}

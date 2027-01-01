@@ -301,3 +301,54 @@ func TestInvokeServerStream(t *testing.T) {
 	}
 	_ = errors.Is(io.EOF, io.EOF)
 }
+
+func TestOutputBatchGuardUsesSelectedSessionAndNeverSendsOldNode(t *testing.T) {
+	server := &mockNodeFileServer{}
+	cc := setupReverseBufConn(t, server, nil)
+	lookup := &fakeSessionLookup{
+		sessions: map[string]*tunnel.NodeSession{"node-1": {ProtocolVersion: 31}},
+		conns:    map[string]*grpc.ClientConn{"node-1": cc},
+	}
+	eng := NewEngine(lookup, 16)
+	req := &internalv1.InvokeNodeUnaryRequest{
+		NodeUuid: "node-1", FullMethod: "/tenon.node.v1.PluginService/Invoke",
+		ForwardMetadata: map[string]string{OutputBatchGuardHeader: "31"},
+	}
+	// The preceding stats may have observed 31, but the route has since changed.
+	lookup.mu.Lock()
+	lookup.sessions["node-1"] = &tunnel.NodeSession{ProtocolVersion: 30}
+	lookup.mu.Unlock()
+	if _, err := eng.InvokeUnary(context.Background(), req); status.Code(err) != codes.FailedPrecondition ||
+		status.Convert(err).Message() != OutputBatchGuardMismatch || eng.TotalReverseRPCs() != 0 {
+		t.Fatalf("old node was not rejected before any send: %v", err)
+	}
+	lookup.mu.Lock()
+	lookup.sessions["node-1"] = &tunnel.NodeSession{ProtocolVersion: 31}
+	lookup.mu.Unlock()
+	req.ForwardMetadata[OutputBatchGuardHeader] = "32"
+	if _, err := eng.InvokeUnary(context.Background(), req); status.Code(err) != codes.FailedPrecondition || eng.TotalReverseRPCs() != 0 {
+		t.Fatalf("Node31 must not receive a Node32 gap negotiation: %v", err)
+	}
+	lookup.mu.Lock()
+	lookup.sessions["node-1"] = &tunnel.NodeSession{ProtocolVersion: 32, ConnEpoch: "new-epoch"}
+	lookup.mu.Unlock()
+	req.ForwardMetadata[OutputBatchGuardHeader] = "32:old-epoch"
+	if _, err := eng.InvokeUnary(context.Background(), req); status.Code(err) != codes.FailedPrecondition || eng.TotalReverseRPCs() != 0 {
+		t.Fatalf("wrong epoch must not be sent: %v", err)
+	}
+	req.ForwardMetadata[OutputBatchGuardHeader] = "32:new-epoch"
+	// Mock node doesn't implement plugin RPC, but the negotiated request is dispatched.
+	res, err := eng.InvokeUnary(context.Background(), req)
+	if err != nil || res == nil || res.GrpcCode != int32(codes.Unimplemented) || eng.TotalReverseRPCs() != 1 {
+		t.Fatalf("new node did not follow normal dispatch: res=%v err=%v", res, err)
+	}
+	// Legacy gateway would forward the deliberately invalid internal header.
+	// gRPC rejects it client-side, before a request reaches the older node.
+	wire, _ := proto.Marshal(&nodev1.FileListRequest{Path: "/not-sent"})
+	var response []byte
+	err = cc.Invoke(metadata.NewOutgoingContext(context.Background(), metadata.Pairs(OutputBatchGuardHeader, "31")),
+		"/tenon.node.v1.FileService/List", wire, &response, grpc.ForceCodec(RawBytesCodec{}))
+	if err == nil || server.lastMD != nil {
+		t.Fatalf("legacy gateway would forward a guarded request: %v", err)
+	}
+}

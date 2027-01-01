@@ -418,6 +418,27 @@ func TestTerminalWSFirstFrameHMACSignatureAndPresetFallbackAndCast(t *testing.T)
 		t.Fatalf("expected terminal:ready, got %q err=%v", string(readyRaw), err)
 	}
 
+	createdEvents, err := rdb.XRange(context.Background(), events.StreamGatewayEvents, "-", "+").Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawCreated := false
+	for _, ev := range createdEvents {
+		if ev.Values["event_type"] == "terminal.session_created" {
+			if ev.Values["node_uuid"] != nodeUUID {
+				t.Fatalf("created event node mismatch")
+			}
+			sawCreated = true
+		}
+	}
+	if !sawCreated {
+		t.Fatal("terminal creation audit must be published before ready")
+	}
+	activeCast, err := os.ReadFile(filepath.Join(recordDir, nodeUUID, sessionUUID+".cast"))
+	if err != nil || !strings.Contains(string(activeCast), `"version":2`) {
+		t.Fatal("active cast header missing before close")
+	}
+
 	termMock.mu.Lock()
 	if !termMock.verifiedFirst {
 		termMock.mu.Unlock()
@@ -454,6 +475,16 @@ func TestTerminalWSFirstFrameHMACSignatureAndPresetFallbackAndCast(t *testing.T)
 		t.Fatalf("expected ECHO:ls -la output, got %q err=%v", string(outRaw), err)
 	}
 
+	// Bracketed paste remains byte-exact at the node and in the cast.
+	pasteText := "\x1b[200~fixture-safe\r中文\x1b[201~"
+	if err := conn.WriteJSON(map[string]any{"action": "terminal:input", "data": pasteText}); err != nil {
+		t.Fatal(err)
+	}
+	_, pasteRaw, err := conn.ReadMessage()
+	if err != nil || !strings.Contains(string(pasteRaw), "fixture-safe") {
+		t.Fatalf("expected pasted echo, got %q err=%v", pasteRaw, err)
+	}
+
 	// 4. Resize
 	if err := conn.WriteJSON(map[string]any{
 		"action": "terminal:resize",
@@ -469,10 +500,17 @@ func TestTerminalWSFirstFrameHMACSignatureAndPresetFallbackAndCast(t *testing.T)
 	time.Sleep(80 * time.Millisecond)
 
 	termMock.mu.Lock()
+	sawPaste := false
 	for _, cmd := range termMock.received {
+		if cmd == pasteText {
+			sawPaste = true
+		}
 		if strings.Contains(cmd, "rm -rf") {
 			t.Fatalf("dangerous command leaked to node: %q", cmd)
 		}
+	}
+	if !sawPaste {
+		t.Fatal("bracketed paste bytes were changed or not forwarded")
 	}
 	if termMock.resizeCols != 120 || termMock.resizeRows != 40 {
 		t.Fatalf("expected resize 120x40, got %dx%d", termMock.resizeCols, termMock.resizeRows)
@@ -486,6 +524,10 @@ func TestTerminalWSFirstFrameHMACSignatureAndPresetFallbackAndCast(t *testing.T)
 		t.Fatalf("expected .cast file at %s: %v", castPath, err)
 	}
 	castStr := string(castBytes)
+	encodedPaste, _ := json.Marshal(pasteText)
+	if !strings.Contains(castStr, string(encodedPaste)) {
+		t.Fatal("bracketed paste original input missing from audit cast")
+	}
 	if !strings.Contains(castStr, `"version":2`) || !strings.Contains(castStr, `"width":100`) || !strings.Contains(castStr, `"ls -la\n"`) || !strings.Contains(castStr, `"ECHO:ls -la\n"`) {
 		t.Fatalf("unexpected asciinema v2 .cast content:\n%s", castStr)
 	}
@@ -644,9 +686,48 @@ func TestLiveWSPresenceOnlineOfflinePush(t *testing.T) {
 		t.Fatalf("unexpected node:offline frame: %s", string(offRaw))
 	}
 
+	// CAS usage is Redis-only, including the publishing gateway itself.
+	payload := `{"origin_gateway_id":"gw-local","redis_only":true,"frame":{"action":"node:update_usage_data","data":{"cpu_usage":42}}}`
+	if err := rdb.Publish(context.Background(), telemetry.RedisChannelLivePrefix+nodeUUID, payload).Err(); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	_, usageRaw, err := conn.ReadMessage()
+	if err != nil || !strings.Contains(string(usageRaw), `"cpu_usage":42`) {
+		t.Fatalf("local Redis-only frame not delivered: %s %v", usageRaw, err)
+	}
+
 	// 3. Ensure no duplicate frame was queued from gw-local self-echo
 	_ = conn.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
 	if _, extraRaw, err := conn.ReadMessage(); err == nil {
 		t.Fatalf("unexpected duplicate frame received: %s", string(extraRaw))
+	}
+}
+
+func TestCommandGuardBracketedPastePreservesAnchoredPolicy(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		parts   []string
+		blockAt int
+	}{
+		{"ordinary", []string{"fixture-denied sample"}, 0},
+		{"bracketed", []string{"\x1b[200~fixture-denied sample\x1b[201~"}, 0},
+		{"multiple CRLF lines", []string{"\x1b[200~allowed-fixture\r\nfixture-denied sample\r\nallowed-fixture\x1b[201~"}, 0},
+		{"standalone delimiters", []string{"\x1b[200~", "fixture-", "denied sample", "\x1b[201~"}, 2},
+		{"split delimiter", []string{"\x1b[20", "0~fixture-", "denied sample\x1b[20", "1~"}, 2},
+		{"safe paste", []string{"\x1b[200~allowed-fixture\r\n中文\x1b[201~"}, -1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			guard := compileCommandGuard(&WSTicket{ForbiddenCommands: []string{`^fixture-denied(?: |$)`}})
+			for i, part := range tt.parts {
+				blocked, _ := guard.Check(part)
+				if blocked != (i == tt.blockAt) {
+					t.Fatalf("part %d blocked=%v want=%v", i, blocked, i == tt.blockAt)
+				}
+			}
+			if tt.blockAt < 0 && strings.Contains(guard.lineBuf, "\x1b[20") {
+				t.Fatalf("bracket delimiters polluted policy buffer")
+			}
+		})
 	}
 }

@@ -138,6 +138,18 @@ var MethodPolicies = map[string]MethodPolicy{
 		ClientStreaming:  false,
 		ServerStreaming:  false,
 	},
+	"/tenon.internal.v1.GatewayRelay/Forward": {
+		FullMethod:       "/tenon.internal.v1.GatewayRelay/Forward",
+		Service:          "tenon.internal.v1.GatewayRelay",
+		Method:           "Forward",
+		Critical:         true,
+		PermissionCode:   "internal.gateway_relay.forward",
+		SafeFlag:         "",
+		DefaultTimeoutMs: 0,
+		AuditCategory:    "gateway.relay",
+		ClientStreaming:  true,
+		ServerStreaming:  true,
+	},
 	"/tenon.node.v1.CommandExecutionService/AbortShell": {
 		FullMethod:       "/tenon.node.v1.CommandExecutionService/AbortShell",
 		Service:          "tenon.node.v1.CommandExecutionService",
@@ -1314,6 +1326,30 @@ var MethodPolicies = map[string]MethodPolicy{
 		ClientStreaming:  false,
 		ServerStreaming:  true,
 	},
+	"/tenon.node.v1.ServiceProxy/Open": {
+		FullMethod:       "/tenon.node.v1.ServiceProxy/Open",
+		Service:          "tenon.node.v1.ServiceProxy",
+		Method:           "Open",
+		Critical:         true,
+		PermissionCode:   "node.service_proxy.open",
+		SafeFlag:         "",
+		DefaultTimeoutMs: 0,
+		AuditCategory:    "node.service_proxy",
+		ClientStreaming:  true,
+		ServerStreaming:  true,
+	},
+	"/tenon.node.v1.StdioService/RunMcpSession": {
+		FullMethod:       "/tenon.node.v1.StdioService/RunMcpSession",
+		Service:          "tenon.node.v1.StdioService",
+		Method:           "RunMcpSession",
+		Critical:         true,
+		PermissionCode:   "node.docker.write",
+		SafeFlag:         "docker_manager",
+		DefaultTimeoutMs: 135000,
+		AuditCategory:    "node.docker",
+		ClientStreaming:  false,
+		ServerStreaming:  false,
+	},
 	"/tenon.node.v1.StorageService/CollectStorageInventory": {
 		FullMethod:       "/tenon.node.v1.StorageService/CollectStorageInventory",
 		Service:          "tenon.node.v1.StorageService",
@@ -1422,6 +1458,18 @@ var MethodPolicies = map[string]MethodPolicy{
 		ClientStreaming:  false,
 		ServerStreaming:  false,
 	},
+	"/tenon.node.v1.SystemOperationService/ApplyManagedRepo": {
+		FullMethod:       "/tenon.node.v1.SystemOperationService/ApplyManagedRepo",
+		Service:          "tenon.node.v1.SystemOperationService",
+		Method:           "ApplyManagedRepo",
+		Critical:         true,
+		PermissionCode:   "os_package_proxy.node_bind",
+		SafeFlag:         "system_maintenance",
+		DefaultTimeoutMs: 30000,
+		AuditCategory:    "node.maintenance",
+		ClientStreaming:  false,
+		ServerStreaming:  false,
+	},
 	"/tenon.node.v1.SystemOperationService/CancelMaintenance": {
 		FullMethod:       "/tenon.node.v1.SystemOperationService/CancelMaintenance",
 		Service:          "tenon.node.v1.SystemOperationService",
@@ -1470,6 +1518,18 @@ var MethodPolicies = map[string]MethodPolicy{
 		ClientStreaming:  false,
 		ServerStreaming:  false,
 	},
+	"/tenon.node.v1.SystemOperationService/GetManagedRepoState": {
+		FullMethod:       "/tenon.node.v1.SystemOperationService/GetManagedRepoState",
+		Service:          "tenon.node.v1.SystemOperationService",
+		Method:           "GetManagedRepoState",
+		Critical:         true,
+		PermissionCode:   "os_package_proxy.read",
+		SafeFlag:         "system_maintenance",
+		DefaultTimeoutMs: 10000,
+		AuditCategory:    "node.maintenance",
+		ClientStreaming:  false,
+		ServerStreaming:  false,
+	},
 	"/tenon.node.v1.SystemOperationService/PreviewMaintenanceExecute": {
 		FullMethod:       "/tenon.node.v1.SystemOperationService/PreviewMaintenanceExecute",
 		Service:          "tenon.node.v1.SystemOperationService",
@@ -1489,6 +1549,18 @@ var MethodPolicies = map[string]MethodPolicy{
 		Critical:         true,
 		PermissionCode:   "node.maintenance.read",
 		SafeFlag:         "package_cache_preview",
+		DefaultTimeoutMs: 30000,
+		AuditCategory:    "node.maintenance",
+		ClientStreaming:  false,
+		ServerStreaming:  false,
+	},
+	"/tenon.node.v1.SystemOperationService/RestoreManagedRepo": {
+		FullMethod:       "/tenon.node.v1.SystemOperationService/RestoreManagedRepo",
+		Service:          "tenon.node.v1.SystemOperationService",
+		Method:           "RestoreManagedRepo",
+		Critical:         true,
+		PermissionCode:   "os_package_proxy.node_bind",
+		SafeFlag:         "system_maintenance",
 		DefaultTimeoutMs: 30000,
 		AuditCategory:    "node.maintenance",
 		ClientStreaming:  false,
@@ -1531,6 +1603,8 @@ func LookupMethodPolicy(fullMethod string) (MethodPolicy, bool) {
 		return MethodPolicies["/tenon.internal.v1.GatewayInternalService/InvokeNodeServerStream"], true
 	case "/tenon.internal.v1.GatewayInternalService/InvokeNodeUnary":
 		return MethodPolicies["/tenon.internal.v1.GatewayInternalService/InvokeNodeUnary"], true
+	case "/tenon.internal.v1.GatewayRelay/Forward":
+		return MethodPolicies["/tenon.internal.v1.GatewayRelay/Forward"], true
 	case "/tenon.node.v1.CommandExecutionService/AbortShell":
 		return MethodPolicies["/tenon.node.v1.CommandExecutionService/AbortShell"], true
 	case "/tenon.node.v1.CommandExecutionService/ExecShellSingle":
@@ -1727,6 +1801,10 @@ func LookupMethodPolicy(fullMethod string) (MethodPolicy, bool) {
 		return MethodPolicies["/tenon.node.v1.ProcessService/KillProcess"], true
 	case "/tenon.node.v1.ProcessService/StreamProcessList":
 		return MethodPolicies["/tenon.node.v1.ProcessService/StreamProcessList"], true
+	case "/tenon.node.v1.ServiceProxy/Open":
+		return MethodPolicies["/tenon.node.v1.ServiceProxy/Open"], true
+	case "/tenon.node.v1.StdioService/RunMcpSession":
+		return MethodPolicies["/tenon.node.v1.StdioService/RunMcpSession"], true
 	case "/tenon.node.v1.StorageService/CollectStorageInventory":
 		return MethodPolicies["/tenon.node.v1.StorageService/CollectStorageInventory"], true
 	case "/tenon.node.v1.StorageService/ExecuteStorageOperation":
@@ -1745,6 +1823,8 @@ func LookupMethodPolicy(fullMethod string) (MethodPolicy, bool) {
 		return MethodPolicies["/tenon.node.v1.SystemManagementService/ProbeCapabilities"], true
 	case "/tenon.node.v1.SystemManagementService/QuerySystemUsers":
 		return MethodPolicies["/tenon.node.v1.SystemManagementService/QuerySystemUsers"], true
+	case "/tenon.node.v1.SystemOperationService/ApplyManagedRepo":
+		return MethodPolicies["/tenon.node.v1.SystemOperationService/ApplyManagedRepo"], true
 	case "/tenon.node.v1.SystemOperationService/CancelMaintenance":
 		return MethodPolicies["/tenon.node.v1.SystemOperationService/CancelMaintenance"], true
 	case "/tenon.node.v1.SystemOperationService/ExecuteMaintenance":
@@ -1753,10 +1833,14 @@ func LookupMethodPolicy(fullMethod string) (MethodPolicy, bool) {
 		return MethodPolicies["/tenon.node.v1.SystemOperationService/ExecutePackageCache"], true
 	case "/tenon.node.v1.SystemOperationService/ExecutePowerOperation":
 		return MethodPolicies["/tenon.node.v1.SystemOperationService/ExecutePowerOperation"], true
+	case "/tenon.node.v1.SystemOperationService/GetManagedRepoState":
+		return MethodPolicies["/tenon.node.v1.SystemOperationService/GetManagedRepoState"], true
 	case "/tenon.node.v1.SystemOperationService/PreviewMaintenanceExecute":
 		return MethodPolicies["/tenon.node.v1.SystemOperationService/PreviewMaintenanceExecute"], true
 	case "/tenon.node.v1.SystemOperationService/PreviewPackageCache":
 		return MethodPolicies["/tenon.node.v1.SystemOperationService/PreviewPackageCache"], true
+	case "/tenon.node.v1.SystemOperationService/RestoreManagedRepo":
+		return MethodPolicies["/tenon.node.v1.SystemOperationService/RestoreManagedRepo"], true
 	case "/tenon.node.v1.TerminalService/OpenSession":
 		return MethodPolicies["/tenon.node.v1.TerminalService/OpenSession"], true
 	default:

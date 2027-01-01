@@ -1,3 +1,9 @@
+// Package wsbridge 承载浏览器侧 WebSocket 桥：节点实时遥测订阅与交互终端。
+//
+// 实时通道（/ws/node/live/）同时挂接本地 LiveHub 与跨网关 Redis 频道；终端
+// 通道（/ws/node/terminal/）经 tunnel 反向路由到节点，会话以 asciicast 录制
+// 并发布审计事件。两类通道都依赖 Redis 一次性 ws_ticket（Lua 原子消费，
+// 重放无效）与 Origin 校验；帧写受截止时间约束，断开与心跳由读循环检测。
 package wsbridge
 
 import (
@@ -10,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -33,6 +40,8 @@ import (
 	nodev1 "tenon/gateway/pkg/tenonproto/tenon/node/v1"
 )
 
+// Redis 票据键前缀（sm:gw:ws_ticket:）、终端 OpenSession 方法名（签名用）、
+// 登录等待超时与单帧大小上限（1MiB）。
 const (
 	RedisKeyWSTicketPrefix    = "sm:gw:ws_ticket:"
 	terminalOpenSessionMethod = "/tenon.node.v1.TerminalService/OpenSession"
@@ -43,7 +52,7 @@ const (
 var (
 	uuidRegex = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
-	// Atomically read and delete a one-time WebSocket ticket.
+	// 原子读取并删除一次性 WebSocket 票据（Lua GET+DEL，杜绝竞态重放）。
 	consumeTicketLua = redis.NewScript(`
 local val = redis.call('GET', KEYS[1])
 if val then
@@ -53,13 +62,13 @@ return val
 `)
 )
 
-// TunnelResolver resolves active node sessions and reverse gRPC ClientConns.
+// TunnelResolver 解析活跃节点会话与反向 gRPC ClientConn。
 type TunnelResolver interface {
 	GetReverseClientConn(nodeUUID string) (*tunnel.NodeSession, *grpc.ClientConn, bool)
 	ConnectedCount() uint32
 }
 
-// WSTicketCommandPolicy mirrors Django's terminal_audit policy embedded inside ws_ticket.
+// WSTicketCommandPolicy 对应 ws_ticket 内嵌的 Django terminal_audit 命令策略。
 type WSTicketCommandPolicy struct {
 	Enable             bool   `json:"enable"`
 	DisableTabKey      bool   `json:"disable_tab_key"`
@@ -69,7 +78,7 @@ type WSTicketCommandPolicy struct {
 	DisableCommandList string `json:"disable_command_list"`
 }
 
-// WSTerminalPreset mirrors Django's nested terminal config inside ws_ticket.
+// WSTerminalPreset 对应 ws_ticket 内嵌的 Django 终端预设配置。
 type WSTerminalPreset struct {
 	Username      string                `json:"username"`
 	OsUser        string                `json:"os_user"`
@@ -80,7 +89,7 @@ type WSTerminalPreset struct {
 	IsSuperuser   bool                  `json:"is_superuser"`
 }
 
-// WSTicket represents the JSON payload stored under sm:gw:ws_ticket:<ticket>.
+// WSTicket 是存储于 sm:gw:ws_ticket:<ticket> 下的一次性票据 JSON 载荷。
 type WSTicket struct {
 	Kind               string            `json:"kind"` // "terminal" | "live"
 	NodeUUID           string            `json:"node_uuid"`
@@ -97,7 +106,9 @@ type WSTicket struct {
 	Terminal           *WSTerminalPreset `json:"terminal,omitempty"`
 }
 
-// Options configures the browser WebSocket bridge server.
+// Options 配置浏览器 WebSocket 桥服务。TerminalRecordDir 为终端录制目录；
+// AllowedOrigins 非空时按严格白名单校验 Origin；Tunnels / LiveHub / Events
+// 分别为节点路由、实时帧与审计事件能力。
 type Options struct {
 	GatewayID         string
 	TerminalRecordDir string
@@ -108,14 +119,15 @@ type Options struct {
 	Events            *events.Publisher
 }
 
-// Server serves /healthz, /ws/node/terminal/<uuid>/, and /ws/node/live/<uuid>/.
+// Server 提供 /healthz、/ws/node/terminal/<uuid>/ 与 /ws/node/live/<uuid>/ 路由。
 type Server struct {
 	opts     Options
 	upgrader websocket.Upgrader
 	mux      *http.ServeMux
 }
 
-// NewServer constructs a configured wsbridge HTTP/WebSocket server.
+// NewServer 构造配置完成的 wsbridge HTTP/WebSocket 服务（录制目录缺省
+// data/terminal_records，升级器挂 checkOrigin）。
 func NewServer(opts Options) *Server {
 	if opts.TerminalRecordDir == "" {
 		opts.TerminalRecordDir = "data/terminal_records"
@@ -135,11 +147,13 @@ func NewServer(opts Options) *Server {
 	return s
 }
 
-// Handler returns the HTTP handler for testing or embedding into http.Server.
+// Handler 返回可测试或嵌入 http.Server 的 HTTP 处理器。
 func (s *Server) Handler() http.Handler {
 	return s.mux
 }
 
+// checkOrigin 实施 Origin 校验：配置 AllowedOrigins 时按严格白名单（空
+// Origin 拒绝）；未配置时允许同源或 localhost 回环。
 func (s *Server) checkOrigin(r *http.Request) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if len(s.opts.AllowedOrigins) > 0 {
@@ -175,6 +189,7 @@ func (s *Server) checkOrigin(r *http.Request) bool {
 	}
 }
 
+// handleHealthz 输出健康状态与当前连接节点数（仅 GET/HEAD）。
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -192,6 +207,8 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// extractNodeUUIDFromPath 从路径提取并校验节点 UUID（须为单段且不含多余
+// 路径），返回小写规范值。
 func extractNodeUUIDFromPath(path, prefix string) (string, bool) {
 	if !strings.HasPrefix(path, prefix) {
 		return "", false
@@ -203,6 +220,9 @@ func extractNodeUUIDFromPath(path, prefix string) (string, bool) {
 	return strings.ToLower(rest), true
 }
 
+// consumeAndValidateTicket 经 Lua 原子消费一次性票据（GET+DEL，重放无效），
+// 校验三重过期语义（ExpiresAtMs / ExpiresAt / IssuedAt+ExpiresIn）、kind 与
+// node_uuid 匹配；返回票据、HTTP 状态码与错误信息。
 func (s *Server) consumeAndValidateTicket(ctx context.Context, r *http.Request, expectedKind, urlNodeUUID string) (*WSTicket, int, string) {
 	if s.opts.Redis == nil {
 		return nil, http.StatusServiceUnavailable, "redis unavailable"
@@ -247,8 +267,10 @@ func (s *Server) consumeAndValidateTicket(ctx context.Context, r *http.Request, 
 	return &ticket, http.StatusOK, ""
 }
 
-// --- Live Telemetry WS (/ws/node/live/<uuid>/) ---
+// --- 实时遥测 WS（/ws/node/live/<uuid>/） ---
 
+// handleLiveWS 处理实时遥测订阅：票据校验后同时挂接本地 LiveHub 与跨网关
+// Redis 频道，先补发初始快照，再以 ping/pong 心跳维持连接。
 func (s *Server) handleLiveWS(w http.ResponseWriter, r *http.Request) {
 	nodeUUID, ok := extractNodeUUIDFromPath(r.URL.Path, "/ws/node/live/")
 	if !ok {
@@ -290,7 +312,7 @@ func (s *Server) handleLiveWS(w http.ResponseWriter, r *http.Request) {
 	defer conn.Close()
 	conn.SetReadLimit(maxWSMessageBytes)
 
-	// Send initial snapshot from Redis if available.
+	// Redis 可用时先发送初始快照帧，保证订阅者立即拿到最新值。
 	if s.opts.Redis != nil {
 		if rawUsage, err := s.opts.Redis.Get(ctx, telemetry.RedisKeyNodeUsagePrefix+nodeUUID).Bytes(); err == nil && len(rawUsage) > 0 {
 			if initFrame, err := json.Marshal(map[string]any{
@@ -302,7 +324,7 @@ func (s *Server) handleLiveWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Read loop detects client disconnect / pongs.
+	// 读循环用于检测客户端断开与 pong 心跳（60s 读截止）。
 	go func() {
 		defer cancel()
 		_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
@@ -345,6 +367,8 @@ func (s *Server) handleLiveWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// pumpCrossGatewayLive 将跨网关 Redis 频道消息解封装为帧泵入 out；缓冲满
+// 时丢弃（实时帧允许丢失，不阻塞订阅）。
 func (s *Server) pumpCrossGatewayLive(ctx context.Context, pubsub *redis.PubSub, out chan<- []byte) {
 	defer pubsub.Close()
 	ch := pubsub.Channel()
@@ -358,13 +382,14 @@ func (s *Server) pumpCrossGatewayLive(ctx context.Context, pubsub *redis.PubSub,
 			}
 			var env struct {
 				OriginGatewayID string          `json:"origin_gateway_id"`
+				RedisOnly       bool            `json:"redis_only"`
 				Frame           json.RawMessage `json:"frame"`
 			}
 			if err := json.Unmarshal([]byte(msg.Payload), &env); err != nil {
 				continue
 			}
-			// Skip messages originated on this gateway; already delivered in-memory via LiveHub.
-			if env.OriginGatewayID != "" && env.OriginGatewayID == s.opts.GatewayID {
+			// 跳过本网关产生的消息：已经由 LiveHub 内存路径投递，避免重复。
+			if !env.RedisOnly && env.OriginGatewayID != "" && env.OriginGatewayID == s.opts.GatewayID {
 				continue
 			}
 			if len(env.Frame) == 0 {
@@ -378,13 +403,16 @@ func (s *Server) pumpCrossGatewayLive(ctx context.Context, pubsub *redis.PubSub,
 	}
 }
 
-// --- Interactive Terminal WS (/ws/node/terminal/<uuid>/) ---
+// --- 交互终端 WS（/ws/node/terminal/<uuid>/） ---
 
+// wsClientEnvelope 是浏览器侧 WS 消息信封（action + data）。
 type wsClientEnvelope struct {
 	Action string          `json:"action"`
 	Data   json.RawMessage `json:"data"`
 }
 
+// handleTerminalWS 处理浏览器终端连接：一次性票据校验 → 节点反向隧道查询 →
+// 等待首个 terminal:login 帧 → 签名 OpenSession 元数据 → 双向泵送帧。
 func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 	nodeUUID, ok := extractNodeUUIDFromPath(r.URL.Path, "/ws/node/terminal/")
 	if !ok {
@@ -421,8 +449,8 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	// Wait for browser's first terminal:login frame before opening TerminalService.OpenSession
-	// so the first TerminalClientFrame can be deterministically marshaled and HMAC-SHA512 signed.
+	// 先等待浏览器的首个 terminal:login 帧，再打开 TerminalService.OpenSession：
+	// 这样首个 TerminalClientFrame 可被确定性序列化并做 HMAC-SHA512 签名。
 	firstFrame, initCols, initRows, err := waitForTerminalLogin(wsConn, ticket)
 	if err != nil {
 		return
@@ -493,6 +521,8 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 	_ = grpcStream.CloseSend()
 }
 
+// waitForTerminalLogin 在登录超时（30s）内等待首个 terminal:login 帧并构造
+// 建会话帧；非 JSON 与非登录帧忽略，terminal:close 视为放弃。
 func waitForTerminalLogin(wsConn *websocket.Conn, ticket *WSTicket) (*nodev1.TerminalClientFrame, uint32, uint32, error) {
 	if err := wsConn.SetReadDeadline(time.Now().Add(terminalLoginWaitTimeout)); err != nil {
 		return nil, 0, 0, err
@@ -524,6 +554,8 @@ func waitForTerminalLogin(wsConn *websocket.Conn, ticket *WSTicket) (*nodev1.Ter
 	}
 }
 
+// buildTerminalCreateFrame 将浏览器 terminal:login 载荷构造为节点建会话帧：
+// 拒绝遗留 SSH 字段，票据预设优先于浏览器载荷，返回初始行列与拒绝原因。
 func buildTerminalCreateFrame(rawData json.RawMessage, ticket *WSTicket) (*nodev1.TerminalClientFrame, uint32, uint32, string) {
 	// 纯本地 PTY 终端：拒绝任何遗留 SSH / 跳板字段（host/port/password/allow_pivot）。
 	if len(rawData) > 0 {
@@ -610,6 +642,8 @@ func buildTerminalCreateFrame(rawData json.RawMessage, ticket *WSTicket) (*nodev
 	return frame, cols, rows, ""
 }
 
+// signTerminalOpenSessionFrame 对 OpenSession 方法名、时间戳、nonce 与载荷
+// SHA-512 摘要做 HMAC-SHA512 签名；生成的元数据头供节点侧验签。
 func signTerminalOpenSessionFrame(nodeSignKey string, wireBytes []byte) (tsHeader, nonceHeader, hmacHeader string, err error) {
 	var nonceBuf [16]byte
 	if _, err := rand.Read(nonceBuf[:]); err != nil {
@@ -628,6 +662,8 @@ func signTerminalOpenSessionFrame(nodeSignKey string, wireBytes []byte) (tsHeade
 	return tsHeader, nonceHeader, hmacHeader, nil
 }
 
+// terminalSession 是单个浏览器终端会话：WS 连接、节点 gRPC 流、命令守卫与
+// 录制状态；wsWriteMu 保证并发帧写不交错，closeOnce 保证收尾幂等。
 type terminalSession struct {
 	server     *Server
 	ws         *websocket.Conn
@@ -649,12 +685,14 @@ type terminalSession struct {
 	closeOnce sync.Once
 }
 
+// sendWS 在写锁保护下向浏览器发送一帧（双向泵送并发安全）。
 func (ts *terminalSession) sendWS(action string, data any) error {
 	ts.wsWriteMu.Lock()
 	defer ts.wsWriteMu.Unlock()
 	return writeWSFrame(ts.ws, action, data)
 }
 
+// writeWSFrame 发送 {"action", "data"} JSON 帧，写截止 5s。
 func writeWSFrame(conn *websocket.Conn, action string, data any) error {
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	return conn.WriteJSON(map[string]any{
@@ -663,6 +701,8 @@ func writeWSFrame(conn *websocket.Conn, action string, data any) error {
 	})
 }
 
+// pumpNodeToBrowser 节点→浏览器方向：SessionCreated 触发录制与审计事件，
+// 输出 / 登录失败 / 未启用 / 会话关闭逐一映射为终端帧。
 func (ts *terminalSession) pumpNodeToBrowser(ctx context.Context) error {
 	for {
 		if ctx.Err() != nil {
@@ -682,6 +722,7 @@ func (ts *terminalSession) pumpNodeToBrowser(ctx context.Context) error {
 				_ = ts.sendWS("terminal:login_failed", map[string]any{"reason": err.Error()})
 				return err
 			}
+			ts.publishSessionCreated(ctx, sid)
 			_ = ts.sendWS("terminal:ready", map[string]any{
 				"index":      f.SessionCreated.Index,
 				"session_id": sid,
@@ -717,6 +758,8 @@ func (ts *terminalSession) pumpNodeToBrowser(ctx context.Context) error {
 	}
 }
 
+// pumpBrowserToNode 浏览器→节点方向：输入经命令守卫检查（命中即阻断并审计），
+// resize 同步会话行列，close 通知节点并收尾。
 func (ts *terminalSession) pumpBrowserToNode(ctx context.Context) error {
 	for {
 		if ctx.Err() != nil {
@@ -805,6 +848,7 @@ func (ts *terminalSession) pumpBrowserToNode(ctx context.Context) error {
 	}
 }
 
+// parseTerminalInput 兼容两种输入载荷：裸字符串与 {command|data} 对象。
 func parseTerminalInput(raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return ""
@@ -833,6 +877,8 @@ func (ts *terminalSession) currentSessionID() string {
 	return sid
 }
 
+// startRecording 打开 asciicast v2 录制文件（O_EXCL 防覆盖）：session_id 须
+// 为 UUID，落盘路径经相对性校验防目录逃逸；写入含初始行列的头部帧。
 func (ts *terminalSession) startRecording(sessionID string) error {
 	if !uuidRegex.MatchString(sessionID) {
 		return errors.New("invalid session_id returned by node")
@@ -856,7 +902,7 @@ func (ts *terminalSession) startRecording(sessionID string) error {
 		return errors.New("terminal record path escape rejected")
 	}
 
-	f, err := os.OpenFile(absTarget, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	f, err := os.OpenFile(absTarget, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o640)
 	if err != nil {
 		return fmt.Errorf("open cast file: %w", err)
 	}
@@ -879,13 +925,50 @@ func (ts *terminalSession) startRecording(sessionID string) error {
 		"env":       map[string]string{"TERM": "xterm-256color"},
 	})
 	ts.stateMu.Lock()
-	if ts.castFile != nil {
-		_, _ = ts.castFile.Write(append(header, '\n'))
+	defer ts.stateMu.Unlock()
+	if ts.castFile == nil {
+		return errors.New("terminal recording closed before header")
 	}
-	ts.stateMu.Unlock()
+	if _, err := ts.castFile.Write(append(header, '\n')); err != nil {
+		_ = ts.castFile.Close()
+		ts.castFile = nil
+		return fmt.Errorf("write terminal recording header: %w", err)
+	}
 	return nil
 }
 
+// publishSessionCreated 在就绪前记录已认证身份。事件存储的临时故障不阻止
+// 已开始录制的 PTY 继续运行；有界的独立重试可能在关闭后到达，由宿主处理。
+func (ts *terminalSession) publishSessionCreated(ctx context.Context, sid string) {
+	publisher := ts.server.opts.Events
+	if publisher == nil {
+		log.Print("[terminal-audit] session creation publisher unavailable")
+		return
+	}
+	node := ts.nodeUUID
+	payload := map[string]any{"node_uuid": node, "session_id": sid,
+		"user_id": ts.ticket.UserID, "client_ip": ts.ws.RemoteAddr().String()}
+	first, cancel := context.WithTimeout(ctx, time.Second)
+	_, err := publisher.PublishEvent(first, "terminal.session_created", node, payload)
+	cancel()
+	if err == nil {
+		return
+	}
+	go func() {
+		for _, delay := range []time.Duration{250 * time.Millisecond, time.Second, 3 * time.Second} {
+			time.Sleep(delay)
+			attempt, stop := context.WithTimeout(context.Background(), time.Second)
+			_, retryErr := publisher.PublishEvent(attempt, "terminal.session_created", node, payload)
+			stop()
+			if retryErr == nil {
+				return
+			}
+		}
+		log.Print("[terminal-audit] session creation event retry exhausted")
+	}()
+}
+
+// recordEvent 以 [elapsed, type, text] 行追加录制；录制未开启时静默跳过。
 func (ts *terminalSession) recordEvent(streamType, text string) {
 	ts.stateMu.Lock()
 	f := ts.castFile
@@ -902,6 +985,8 @@ func (ts *terminalSession) recordEvent(streamType, text string) {
 	ts.stateMu.Unlock()
 }
 
+// finalize 幂等收尾：关闭录制文件并发布 terminal.session_closed 审计事件
+// （含时长、原因与录制路径）。
 func (ts *terminalSession) finalize(reason string) {
 	ts.closeOnce.Do(func() {
 		ts.stateMu.Lock()
@@ -935,12 +1020,18 @@ func (ts *terminalSession) finalize(reason string) {
 	})
 }
 
+// commandGuard 是终端命令守卫：禁用命令编译为正则集合，同时匹配原始输入、
+// 去粘贴视图与行缓冲（模拟终端行编辑语义）。
 type commandGuard struct {
-	mu       sync.Mutex
-	patterns []*regexp.Regexp
-	lineBuf  string
+	mu          sync.Mutex
+	patterns    []*regexp.Regexp
+	lineBuf     string
+	bracketTail string
 }
 
+// compileCommandGuard 从票据 ForbiddenCommands、DisableCommandList 与
+// Terminal.CommandPolicy 汇总禁用模式；DangerCommandMode 为 block 时额外
+// 并入 DangerCommandList；非法正则按字面量匹配。
 func compileCommandGuard(ticket *WSTicket) *commandGuard {
 	g := &commandGuard{}
 	if ticket == nil {
@@ -976,6 +1067,35 @@ func compileCommandGuard(ticket *WSTicket) *commandGuard {
 	return g
 }
 
+// stripBracketedPaste 仅从策略视图移除 xterm 的两个标准粘贴定界符；传给
+// 节点与审计的输入保持原样。不完整的定界符跨 WebSocket 帧保留，最多五字节。
+func (g *commandGuard) stripBracketedPaste(input string) string {
+	const begin, end = "\x1b[200~", "\x1b[201~"
+	if g.bracketTail == "" && !strings.ContainsRune(input, '\x1b') {
+		return input
+	}
+	text := g.bracketTail + input
+	g.bracketTail = ""
+	var result strings.Builder
+	for len(text) > 0 {
+		switch {
+		case strings.HasPrefix(text, begin):
+			text = text[len(begin):]
+		case strings.HasPrefix(text, end):
+			text = text[len(end):]
+		case strings.HasPrefix(begin, text) || strings.HasPrefix(end, text):
+			g.bracketTail = text
+			return result.String()
+		default:
+			result.WriteByte(text[0])
+			text = text[1:]
+		}
+	}
+	return result.String()
+}
+
+// Check 判定输入是否命中禁用模式，返回 (是否阻断, 命中模式)。逐字符维护
+// 行缓冲（退格 / 回车语义），命中即清空缓冲与粘贴尾巴防连续误报。
 func (g *commandGuard) Check(input string) (bool, string) {
 	if g == nil || len(g.patterns) == 0 {
 		return false, ""
@@ -983,19 +1103,22 @@ func (g *commandGuard) Check(input string) (bool, string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	semantic := g.stripBracketedPaste(input)
 	for _, re := range g.patterns {
-		if re.MatchString(input) {
+		if re.MatchString(input) || (semantic != "" && semantic != input && re.MatchString(semantic)) {
 			g.lineBuf = ""
+			g.bracketTail = ""
 			return true, re.String()
 		}
 	}
 
-	for _, r := range input {
+	for _, r := range semantic {
 		switch r {
 		case '\r', '\n':
 			for _, re := range g.patterns {
 				if re.MatchString(g.lineBuf) {
 					g.lineBuf = ""
+					g.bracketTail = ""
 					return true, re.String()
 				}
 			}
@@ -1013,6 +1136,7 @@ func (g *commandGuard) Check(input string) (bool, string) {
 			for _, re := range g.patterns {
 				if re.MatchString(g.lineBuf) {
 					g.lineBuf = ""
+					g.bracketTail = ""
 					return true, re.String()
 				}
 			}
@@ -1021,7 +1145,8 @@ func (g *commandGuard) Check(input string) (bool, string) {
 	return false, ""
 }
 
-// ListenAndServe starts an HTTP server on addr with graceful shutdown support.
+// ListenAndServe 在 ln 上启动 HTTP 服务；ctx 取消时 5s 优雅关闭，
+// ErrServerClosed 归一为 nil。
 func (s *Server) ListenAndServe(ctx context.Context, ln net.Listener) error {
 	srv := &http.Server{
 		Handler:           s.mux,

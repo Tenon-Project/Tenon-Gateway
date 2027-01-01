@@ -49,6 +49,8 @@ type FileTarget struct {
 
 // ServerConfig 是 pip 入口服务配置（独立并发预算与超时）。
 type ServerConfig struct {
+	// WaitPart 等待分片就绪信号（订阅 Redis 频道）；nil 时流式取件每次
+	// 最多等 1s 后重查状态。
 	WaitPart func(context.Context, string)
 	BasePath string // 对外基址，如 /pip
 	Provider PolicyProvider

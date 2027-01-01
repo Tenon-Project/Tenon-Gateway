@@ -1,3 +1,6 @@
+// Package pki 实现网关节点的 mTLS PKI 校验：TLS 1.3 双向认证、SPIFFE SAN
+// 节点身份提取、CA 动态重载（文件 → Redis → Panel 三级回落）、基于 Redis
+// ZSet + PubSub 的内存 CRL 撤销检查，以及证书指纹到节点身份的绑定。
 package pki
 
 import (
@@ -25,11 +28,11 @@ import (
 )
 
 const (
-	// RedisKeyActiveCAPEM holds the active CA bundle PEM in Redis.
+	// RedisKeyActiveCAPEM 保存在 Redis 中的当前生效 CA 证书包 PEM。
 	RedisKeyActiveCAPEM = "sm:pki:active_ca_pem"
-	// RedisKeyCRL is the Redis ZSet storing revoked certificate serials scored by expiry timestamp.
+	// RedisKeyCRL 是存储已撤销证书序列号的 Redis ZSet，score 为过期时间戳。
 	RedisKeyCRL = "sm:pki:crl"
-	// RedisChannelCRLNotify is the Redis PubSub channel for immediate revocation notifications.
+	// RedisChannelCRLNotify 是用于即时撤销通知的 Redis PubSub 频道。
 	RedisChannelCRLNotify = "sm:pki:crl:notify"
 
 	spiffeScheme = "spiffe"
@@ -39,14 +42,14 @@ const (
 
 var uuidRegex = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
-// RevocationEvent describes a certificate revocation received from Redis CRL sync or PubSub.
+// RevocationEvent 描述从 Redis CRL 同步或 PubSub 收到的证书撤销事件。
 type RevocationEvent struct {
 	Serial    string `json:"serial"`
 	NodeUUID  string `json:"node_uuid,omitempty"`
 	ExpiresAt int64  `json:"expires_at,omitempty"`
 }
 
-// NodeAuthInfo implements credentials.AuthInfo for pre-handshaken mTLS connections.
+// NodeAuthInfo 为预握手 mTLS 连接实现 credentials.AuthInfo。
 type NodeAuthInfo struct {
 	credentials.CommonAuthInfo
 	NodeUUID   string
@@ -55,12 +58,12 @@ type NodeAuthInfo struct {
 	TLSState   tls.ConnectionState
 }
 
-// AuthType returns "tls" to match gRPC TLS credentials semantics.
+// AuthType 返回 "tls"，与 gRPC TLS 凭据语义保持一致。
 func (NodeAuthInfo) AuthType() string {
 	return "tls"
 }
 
-// Options configures the mTLS PKI verifier.
+// Options 配置 mTLS PKI 校验器。
 type Options struct {
 	CACertPath       string
 	TLSCertPath      string
@@ -74,8 +77,8 @@ type Options struct {
 	OnRevoke         func(RevocationEvent)
 }
 
-// Verifier enforces TLS 1.3 mTLS verification, SPIFFE SAN extraction, dynamic CA reloading,
-// and in-memory CRL checking backed by Redis ZSet + PubSub.
+// Verifier 强制 TLS 1.3 mTLS 校验、SPIFFE SAN 提取、CA 动态重载，
+// 以及由 Redis ZSet + PubSub 支撑的内存 CRL 检查。
 type Verifier struct {
 	opts       Options
 	httpClient *http.Client
@@ -96,7 +99,7 @@ type Verifier struct {
 	closed atomic.Bool
 }
 
-// NewVerifier initializes a PKI Verifier. Callers should call ReloadCA and SyncCRL before serving.
+// NewVerifier 初始化 PKI 校验器。调用方应在对外服务前调用 ReloadCA 与 SyncCRL。
 func NewVerifier(opts Options) *Verifier {
 	hc := opts.HTTPClient
 	if hc == nil {
@@ -116,14 +119,14 @@ func NewVerifier(opts Options) *Verifier {
 	}
 }
 
-// SetRevokeHandler registers or replaces the revocation callback invoked when CRL entries arrive.
+// SetRevokeHandler 注册或替换 CRL 条目到达时触发的撤销回调。
 func (v *Verifier) SetRevokeHandler(fn func(RevocationEvent)) {
 	v.onRevokeMu.Lock()
 	defer v.onRevokeMu.Unlock()
 	v.onRevoke = fn
 }
 
-// SetCAPEM sets the trusted CA pool directly from PEM bytes (primarily for tests or static bootstrap).
+// SetCAPEM 直接从 PEM 字节设置受信 CA 池（主要用于测试或静态引导）。
 func (v *Verifier) SetCAPEM(pemBytes []byte) error {
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(pemBytes) {
@@ -136,14 +139,14 @@ func (v *Verifier) SetCAPEM(pemBytes []byte) error {
 	return nil
 }
 
-// SetServerCertificate sets the server TLS certificate directly in memory (useful in tests).
+// SetServerCertificate 直接在内存中设置服务端 TLS 证书（测试场景有用）。
 func (v *Verifier) SetServerCertificate(cert tls.Certificate) {
 	v.certMu.Lock()
 	v.serverCrt = &cert
 	v.certMu.Unlock()
 }
 
-// ReloadServerCertificate reloads the server cert/key pair from disk if configured.
+// ReloadServerCertificate 在配置了证书路径时从磁盘重载服务端证书/密钥对。
 func (v *Verifier) ReloadServerCertificate() error {
 	if v.opts.TLSCertPath == "" || v.opts.TLSKeyPath == "" {
 		return nil
@@ -156,8 +159,8 @@ func (v *Verifier) ReloadServerCertificate() error {
 	return nil
 }
 
-// ReloadCA loads CA certificates from (1) GATEWAY_CA_CERT_PATH, (2) Redis sm:pki:active_ca_pem,
-// or (3) Django GET /api/auth/node/ca.
+// ReloadCA 按以下优先级加载 CA 证书：(1) GATEWAY_CA_CERT_PATH 文件、
+// (2) Redis sm:pki:active_ca_pem、(3) Django GET /api/auth/node/ca。
 func (v *Verifier) ReloadCA(ctx context.Context) error {
 	var errs []string
 
@@ -206,6 +209,7 @@ func (v *Verifier) ReloadCA(ctx context.Context) error {
 	return fmt.Errorf("reload CA failed: %s", strings.Join(errs, "; "))
 }
 
+// fetchCAFromPanel 从 Panel 内部接口拉取 CA PEM；兼容裸 PEM 与多种 JSON 信封形状。
 func (v *Verifier) fetchCAFromPanel(ctx context.Context) ([]byte, error) {
 	reqURL := strings.TrimRight(v.opts.PanelInternalURL, "/") + "/api/auth/node/ca"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
@@ -248,7 +252,7 @@ func (v *Verifier) fetchCAFromPanel(ctx context.Context) ([]byte, error) {
 	return body, nil
 }
 
-// TLSConfig builds a TLS 1.3 mTLS server config with dynamic CA & CRL verification.
+// TLSConfig 构造带动态 CA 与 CRL 校验的 TLS 1.3 mTLS 服务端配置。
 func (v *Verifier) TLSConfig() *tls.Config {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS13,
@@ -267,8 +271,8 @@ func (v *Verifier) TLSConfig() *tls.Config {
 	}
 }
 
-// VerifyPeerCertificate verifies the client certificate chain against the live CA pool,
-// ensures valid spiffe://tenon.local/node/<uuid> SAN, and rejects revoked serial numbers.
+// VerifyPeerCertificate 对照实时 CA 池校验客户端证书链，确保存在合法的
+// spiffe://tenon.local/node/<uuid> SAN，并拒绝已撤销的序列号。
 func (v *Verifier) VerifyPeerCertificate(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 	if len(rawCerts) == 0 {
 		return errors.New("missing client certificate")
@@ -317,7 +321,7 @@ func (v *Verifier) VerifyPeerCertificate(rawCerts [][]byte, _ [][]*x509.Certific
 	return nil
 }
 
-// ExtractSPIFFENodeUUID extracts and validates spiffe://tenon.local/node/<node_uuid> from URI SANs.
+// ExtractSPIFFENodeUUID 从 URI SAN 中提取并校验 spiffe://tenon.local/node/<node_uuid>。
 func ExtractSPIFFENodeUUID(cert *x509.Certificate) (string, error) {
 	if cert == nil {
 		return "", errors.New("certificate is nil")
@@ -339,6 +343,7 @@ func ExtractSPIFFENodeUUID(cert *x509.Certificate) (string, error) {
 	return extracted, nil
 }
 
+// parseSPIFFENodeURI 解析单个 URI SAN 是否为合法的节点 SPIFFE ID；不合法返回 false。
 func parseSPIFFENodeURI(uri *url.URL) (string, bool) {
 	if uri == nil || !strings.EqualFold(uri.Scheme, spiffeScheme) || !strings.EqualFold(uri.Host, spiffeHost) {
 		return "", false
@@ -353,8 +358,8 @@ func parseSPIFFENodeURI(uri *url.URL) (string, bool) {
 	return strings.ToLower(nodeUUID), true
 }
 
-// NodeUUIDFromContext extracts the verified node_uuid from gRPC peer TLS / NodeAuthInfo.
-// It never trusts any request payload field.
+// NodeUUIDFromContext 从 gRPC peer TLS / NodeAuthInfo 中提取已校验的 node_uuid。
+// 绝不信任任何请求载荷字段。
 func NodeUUIDFromContext(ctx context.Context) (string, bool) {
 	p, ok := peer.FromContext(ctx)
 	if !ok || p == nil || p.AuthInfo == nil {
@@ -383,7 +388,7 @@ func NodeUUIDFromContext(ctx context.Context) (string, bool) {
 	}
 }
 
-// CertSerialFromContext extracts the normalized leaf certificate serial number from gRPC peer context.
+// CertSerialFromContext 从 gRPC peer 上下文提取归一化的叶子证书序列号。
 func CertSerialFromContext(ctx context.Context) (string, bool) {
 	p, ok := peer.FromContext(ctx)
 	if !ok || p == nil || p.AuthInfo == nil {
@@ -412,6 +417,7 @@ func CertSerialFromContext(ctx context.Context) (string, bool) {
 	}
 }
 
+// nodeUUIDFromTLSState 从 TLS 连接状态的对端证书中提取节点 UUID。
 func nodeUUIDFromTLSState(state tls.ConnectionState) (string, bool) {
 	if len(state.PeerCertificates) == 0 {
 		return "", false
@@ -423,7 +429,7 @@ func nodeUUIDFromTLSState(state tls.ConnectionState) (string, bool) {
 	return nodeUUID, true
 }
 
-// NormalizeBigIntSerial returns canonical lowercase hex serial without leading zeros.
+// NormalizeBigIntSerial 返回无前导零的小写十六进制规范序列号。
 func NormalizeBigIntSerial(serial *big.Int) string {
 	if serial == nil {
 		return ""
@@ -431,7 +437,7 @@ func NormalizeBigIntSerial(serial *big.Int) string {
 	return NormalizeSerial(serial.Text(16))
 }
 
-// NormalizeSerial normalizes hex serial strings (strips colons, spaces, 0x prefix, leading zeros).
+// NormalizeSerial 归一化十六进制序列号字符串（去冒号、空格、0x 前缀与前导零）。
 func NormalizeSerial(raw string) string {
 	s := strings.TrimSpace(strings.ToLower(raw))
 	s = strings.TrimPrefix(s, "0x")
@@ -448,7 +454,7 @@ func NormalizeSerial(raw string) string {
 	return s
 }
 
-// IsRevoked checks whether the given serial number is currently revoked in memory.
+// IsRevoked 检查给定序列号当前是否在内存 CRL 中被撤销。
 func (v *Verifier) IsRevoked(serial *big.Int) bool {
 	norm := NormalizeBigIntSerial(serial)
 	if norm == "" {
@@ -457,7 +463,7 @@ func (v *Verifier) IsRevoked(serial *big.Int) bool {
 	return v.IsSerialRevoked(norm)
 }
 
-// IsSerialRevoked checks whether a normalized or raw serial string is revoked.
+// IsSerialRevoked 检查归一化或原始序列号字符串是否已被撤销（过期条目视为未撤销）。
 func (v *Verifier) IsSerialRevoked(rawSerial string) bool {
 	norm := NormalizeSerial(rawSerial)
 	if norm == "" {
@@ -476,7 +482,7 @@ func (v *Verifier) IsSerialRevoked(rawSerial string) bool {
 	return true
 }
 
-// AddRevoked inserts or updates a revoked serial in memory.
+// AddRevoked 在内存中插入或更新一条已撤销序列号（含过期时间）。
 func (v *Verifier) AddRevoked(serial string, expiresAt time.Time) {
 	norm := NormalizeSerial(serial)
 	if norm == "" {
@@ -487,7 +493,8 @@ func (v *Verifier) AddRevoked(serial string, expiresAt time.Time) {
 	v.crlMu.Unlock()
 }
 
-// SyncCRL reconciles the full in-memory CRL from Redis ZSet sm:pki:crl.
+// SyncCRL 从 Redis ZSet sm:pki:crl 全量对账内存 CRL：过期条目剔除，
+// 新出现的撤销序列触发回调（用于立即断开对应活跃连接）。
 func (v *Verifier) SyncCRL(ctx context.Context) error {
 	if v.opts.Redis == nil {
 		return nil
@@ -531,8 +538,8 @@ func (v *Verifier) SyncCRL(ctx context.Context) error {
 	return nil
 }
 
-// StartSyncLoops launches background CRL PubSub listener, periodic CRL reconciliation (60s),
-// and periodic CA/server-cert reload until ctx is cancelled.
+// StartSyncLoops 启动后台 CRL PubSub 监听、周期性 CRL 对账与 CA/服务端证书
+// 周期重载，直到 ctx 取消。
 func (v *Verifier) StartSyncLoops(ctx context.Context) {
 	if v.opts.Redis != nil {
 		go v.runCRLPubSub(ctx)
@@ -540,6 +547,7 @@ func (v *Verifier) StartSyncLoops(ctx context.Context) {
 	go v.runReconcileLoop(ctx)
 }
 
+// runReconcileLoop 按各自周期执行 CRL 对账与 CA/服务端证书重载。
 func (v *Verifier) runReconcileLoop(ctx context.Context) {
 	crlTicker := time.NewTicker(v.opts.CRLSyncInterval)
 	caTicker := time.NewTicker(v.opts.CAReloadInterval)
@@ -559,6 +567,8 @@ func (v *Verifier) runReconcileLoop(ctx context.Context) {
 	}
 }
 
+// runCRLPubSub 监听 CRL 撤销通知频道；断线后指数退避重连（上限 5s），
+// 每次重订阅后立即全量对账一次，消除订阅窗口内的竞态。
 func (v *Verifier) runCRLPubSub(ctx context.Context) {
 	backoff := 200 * time.Millisecond
 	for {
@@ -567,7 +577,7 @@ func (v *Verifier) runCRLPubSub(ctx context.Context) {
 		}
 		pubsub := v.opts.Redis.Subscribe(ctx, RedisChannelCRLNotify)
 		ch := pubsub.Channel()
-		// Reconcile once right after subscribing to close any race window.
+		// 订阅完成后立即全量对账一次，消除订阅窗口内的竞态。
 		_ = v.SyncCRL(ctx)
 
 		connected := true
@@ -597,8 +607,8 @@ func (v *Verifier) runCRLPubSub(ctx context.Context) {
 	}
 }
 
-// HandleCRLNotification processes a single CRL PubSub message, updates the in-memory CRL,
-// and triggers the revocation callback synchronously so active connections close immediately.
+// HandleCRLNotification 处理单条 CRL PubSub 消息：更新内存 CRL，并同步触发
+// 撤销回调，使活跃连接立即关闭。支持单序列号与批量序列号两种载荷。
 func (v *Verifier) HandleCRLNotification(payload string) {
 	trimmed := strings.TrimSpace(payload)
 	if strings.HasPrefix(trimmed, "{") {
@@ -640,6 +650,7 @@ func (v *Verifier) HandleCRLNotification(payload string) {
 	v.dispatchRevoke(ev)
 }
 
+// dispatchRevoke 在回调已注册时同步派发撤销事件。
 func (v *Verifier) dispatchRevoke(ev RevocationEvent) {
 	v.onRevokeMu.RLock()
 	fn := v.onRevoke
@@ -649,6 +660,8 @@ func (v *Verifier) dispatchRevoke(ev RevocationEvent) {
 	}
 }
 
+// parseRevocationPayload 解析撤销载荷：JSON 对象、"<node_uuid>:<serial>" 或裸序列号/UUID，
+// 并在缺少过期时间时以 ZSet score 兜底。
 func parseRevocationPayload(raw string, score float64) RevocationEvent {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -665,7 +678,7 @@ func parseRevocationPayload(raw string, score float64) RevocationEvent {
 			return ev
 		}
 	}
-	// Support "<node_uuid>:<serial>" or plain "<serial>"
+	// 兼容 "<node_uuid>:<serial>" 或裸 "<serial>" 两种形态。
 	if parts := strings.SplitN(trimmed, ":", 2); len(parts) == 2 && uuidRegex.MatchString(strings.TrimSpace(parts[0])) {
 		ev.NodeUUID = strings.ToLower(strings.TrimSpace(parts[0]))
 		ev.Serial = NormalizeSerial(parts[1])
@@ -680,6 +693,7 @@ func parseRevocationPayload(raw string, score float64) RevocationEvent {
 	return ev
 }
 
+// unixScoreToTime 把时间戳转为 time.Time：≥1e12 视为毫秒，否则按秒解释。
 func unixScoreToTime(ts int64, score float64) time.Time {
 	val := ts
 	if val == 0 && score > 0 {
@@ -688,7 +702,6 @@ func unixScoreToTime(ts int64, score float64) time.Time {
 	if val <= 0 {
 		return time.Time{}
 	}
-	// Interpret >= 1e12 as milliseconds.
 	if val >= 1_000_000_000_000 {
 		return time.UnixMilli(val)
 	}

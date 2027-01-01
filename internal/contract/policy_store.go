@@ -1,3 +1,6 @@
+// Package contract 维护节点 RPC 方法策略快照：编译期内置策略 + Panel 下发的
+// 动态节点策略合并为单一查找表（LookupActiveMethodPolicy），供代理引擎做
+// 白名单校验。动态快照经 ETag 增量刷新，替换时保留内部策略并做严格校验。
 package contract
 
 import (
@@ -19,6 +22,8 @@ var policyETagPattern = regexp.MustCompile(`^"sha256-[0-9a-f]{64}"$`)
 
 var nodeRPCNamePattern = regexp.MustCompile(`^/tenon\.node\.v1\.[A-Za-z][A-Za-z0-9]*/[A-Za-z][A-Za-z0-9]*$`)
 
+// policySnapshot 是一次原子替换的完整策略快照：策略表 + ETag + 来源面板
+// + 凭据哈希（后三者用于判断 304 复用是否仍有效）。
 type policySnapshot struct {
 	policies       map[string]MethodPolicy
 	etag           string
@@ -29,6 +34,7 @@ type policySnapshot struct {
 var activePolicies atomic.Pointer[policySnapshot]
 var policyUpdateMu sync.Mutex
 
+// init 以编译期内置策略初始化活动快照，保证进程启动即有可用白名单。
 func init() {
 	initial := make(map[string]MethodPolicy, len(MethodPolicies))
 	for method, policy := range MethodPolicies {
@@ -37,7 +43,7 @@ func init() {
 	activePolicies.Store(&policySnapshot{policies: initial})
 }
 
-// LookupActiveMethodPolicy checks the compiled policy set plus the latest Panel policy snapshot.
+// LookupActiveMethodPolicy 在编译期策略集与最新 Panel 策略快照中查找方法策略。
 func LookupActiveMethodPolicy(fullMethod string) (MethodPolicy, bool) {
 	snapshot := activePolicies.Load()
 	if snapshot == nil {
@@ -47,13 +53,15 @@ func LookupActiveMethodPolicy(fullMethod string) (MethodPolicy, bool) {
 	return policy, ok
 }
 
-// ReplaceNodeMethodPolicies atomically replaces node RPC policies while retaining internal policies.
+// ReplaceNodeMethodPolicies 原子替换节点 RPC 策略，同时保留内部策略。
 func ReplaceNodeMethodPolicies(policies []MethodPolicy) error {
 	policyUpdateMu.Lock()
 	defer policyUpdateMu.Unlock()
 	return replaceNodeMethodPolicies(policies, "", "", [32]byte{})
 }
 
+// replaceNodeMethodPolicies 校验并原子安装节点策略快照：保留非节点策略，
+// 逐条校验方法名形状、服务前缀、权限码、审计类别与超时上限，拒绝重复与保留项。
 func replaceNodeMethodPolicies(policies []MethodPolicy, etag, panelURL string, credentialHash [32]byte) error {
 	if len(policies) == 0 {
 		return errors.New("empty node RPC policy snapshot")
@@ -83,12 +91,14 @@ func replaceNodeMethodPolicies(policies []MethodPolicy, etag, panelURL string, c
 	return nil
 }
 
-// FetchNodeMethodPolicies retrieves the current generated Panel policy set using the gateway secret.
+// FetchNodeMethodPolicies 用网关密钥从 Panel 拉取当前生成的策略集；
+// 带 ETag 条件请求（If-None-Match），304 时校验回显 ETag 防止伪造，
+// 200 时校验 ETag 与内容 SHA-256 一致后原子替换。
 func FetchNodeMethodPolicies(client *http.Client, panelURL, secret string) error {
 	if client == nil || strings.TrimSpace(panelURL) == "" || strings.TrimSpace(secret) == "" {
 		return errors.New("gateway policy sync is not configured")
 	}
-	// Serialize refreshes so an older concurrent response cannot replace a newer snapshot.
+	// 串行化刷新，防止较旧的并发响应覆盖更新的快照。
 	policyUpdateMu.Lock()
 	defer policyUpdateMu.Unlock()
 	panelURL = strings.TrimRight(panelURL, "/")
@@ -126,7 +136,7 @@ func FetchNodeMethodPolicies(client *http.Client, panelURL, secret string) error
 	}
 	etag := resp.Header.Get("ETag")
 	if !policyETagPattern.MatchString(etag) {
-		// Older Panels may return a generic middleware ETag; keep unconditional refresh compatibility.
+		// 旧版 Panel 可能返回通用中间件 ETag；保持无条件刷新的兼容性。
 		etag = ""
 	} else if etag != fmt.Sprintf(`"sha256-%x"`, sha256.Sum256(body)) {
 		return errors.New("Panel node RPC policy ETag does not match content")

@@ -2,18 +2,26 @@ package telemetry
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/peer"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
+	"tenon/gateway/internal/pki"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"tenon/gateway/internal/events"
 	commonv1 "tenon/gateway/pkg/tenonproto/tenon/common/v1"
@@ -333,6 +341,9 @@ func TestTDengineDegradationAndFallbackStream(t *testing.T) {
 		NodeUsages: []*gatewayv1.NodeUsageSample{
 			{CpuUsage: 10, Loadavg_1M: 0.1, Loadavg_5M: 0.1, Loadavg_15M: 0.1},
 		},
+		PluginMetrics: []*gatewayv1.PluginMetricSample{
+			{PluginId: "demo", ProjectId: "p1", Stream: "metrics", EntityId: "e1", MetricName: "loss", Sequence: 1, NumericValue: 0.5, Source: "agent"},
+		},
 	})
 	if err := in.Flush(context.Background()); err != nil {
 		t.Fatalf("Flush fallback failed: %v", err)
@@ -344,8 +355,11 @@ func TestTDengineDegradationAndFallbackStream(t *testing.T) {
 	}
 
 	fb, err := rdb.XRange(context.Background(), events.StreamTelemetryFallback, "-", "+").Result()
-	if err != nil || len(fb) == 0 {
-		t.Fatalf("expected entries in %s, got %d err=%v", events.StreamTelemetryFallback, len(fb), err)
+	if err != nil || len(fb) != 1 || fb[0].Values["table"] != "st_plugin_metric" {
+		t.Fatalf("expected only plugin fallback in %s, got %v err=%v", events.StreamTelemetryFallback, fb, err)
+	}
+	if in.HistoryDropCounts()["node_usage"] != 1 {
+		t.Fatal("discarded node history not counted")
 	}
 }
 
@@ -408,5 +422,439 @@ func TestEdgeAlarmTransitionStateMachine(t *testing.T) {
 	}
 	if !strings.Contains(evs[1].Values["payload"].(string), `"to_state":"normal"`) {
 		t.Fatalf("expected second transition to_state=normal, got %v", evs[1].Values["payload"])
+	}
+}
+
+func TestHistoryBackpressureMaintainsLiveAndAlarmAndRejectsHistoricalAck(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+	ctx := context.Background()
+	node := "11111111-1111-1111-1111-111111111111"
+	started, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 11, "desc": "Unable to establish connection"})
+	}))
+	defer server.Close()
+	hub := NewLiveHub()
+	live, unsubscribe := hub.Subscribe(node)
+	defer unsubscribe()
+	in := NewIngestor(Options{TDengineURL: server.URL, Redis: rdb, Events: events.NewPublisher(rdb, "gw"), LiveHub: hub})
+	in.initialized = true
+	rule, _ := json.Marshal(AlarmRule{Enable: true, ConsecutiveThreshold: 2, CPU: ThresholdRule{Enable: true, Threshold: 80}})
+	if err := rdb.Set(ctx, RedisKeyAlarmRulePrefix+node, rule, 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	rows := make([]tdRow, maxPendingRows)
+	for i := range rows {
+		rows[i] = tdRow{table: "usage", nodeUUID: node, sqlPart: "sample", fallback: i}
+	}
+	if !in.enqueueRows(rows) {
+		t.Fatal("cannot fill history budget")
+	}
+	done := make(chan error, 1)
+	go func() { done <- in.Flush(ctx) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("history HTTP flush not started")
+	}
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	makeBatch := func(seq uint64, cpu float64) *gatewayv1.TelemetryBatch {
+		return &gatewayv1.TelemetryBatch{BatchSeq: seq, SentAtMs: 1700000000000 + int64(seq), NodeUsages: []*gatewayv1.NodeUsageSample{{CpuUsage: cpu}}}
+	}
+	first := makeBatch(1, 90)
+	for i := 0; i < 2; i++ {
+		accepted, err := in.processBatch(ctx, node, first)
+		if accepted != 0 || status.Code(err) != codes.ResourceExhausted {
+			t.Fatalf("bad history ACK %d/%v", accepted, err)
+		}
+	}
+	if got := rdb.Get(ctx, RedisKeyNodeUsagePrefix+node).Val(); !strings.Contains(got, `"cpu_usage":90`) {
+		t.Fatalf("realtime Redis missing: %s", got)
+	}
+	select {
+	case msg := <-live:
+		if !strings.Contains(string(msg), `"cpu_usage":90`) {
+			t.Fatal(string(msg))
+		}
+	default:
+		t.Fatal("no realtime frame")
+	}
+	select {
+	case msg := <-live:
+		t.Fatalf("duplicate realtime frame %s", msg)
+	default:
+	}
+	if got := rdb.XLen(ctx, events.StreamGatewayEvents).Val(); got != 0 {
+		t.Fatalf("retry incorrectly counts as breach: %d", got)
+	}
+	second := makeBatch(2, 91)
+	if accepted, err := in.processBatch(ctx, node, second); accepted != 0 || status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("bad history ACK %d/%v", accepted, err)
+	}
+	if got := rdb.XLen(ctx, events.StreamGatewayEvents).Val(); got != 1 {
+		t.Fatalf("second distinct measurement should alarm: %d", got)
+	}
+	if in.pendingRows != maxPendingRows {
+		t.Fatal("history budget was enlarged")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if in.pendingRows != 0 || rdb.Get(ctx, RedisKeyTDengineDegraded).Val() != "1" {
+		t.Fatal("history not released/degraded")
+	}
+	if got := rdb.XLen(ctx, events.StreamTelemetryFallback).Val(); got == 0 {
+		t.Fatal("history fallback not written")
+	}
+	if accepted, err := in.processBatch(ctx, node, second); accepted != 1 || err != nil {
+		t.Fatalf("history retry not admitted %d/%v", accepted, err)
+	}
+	if got := rdb.XLen(ctx, events.StreamGatewayEvents).Val(); got != 1 {
+		t.Fatalf("history retry caused duplicate alarm %d", got)
+	}
+	if accepted, err := in.processBatch(ctx, node, makeBatch(3, 40)); accepted != 1 || err != nil {
+		t.Fatalf("fresh history rejected %d/%v", accepted, err)
+	}
+	if got := rdb.XLen(ctx, events.StreamGatewayEvents).Val(); got != 2 {
+		t.Fatalf("missing recovery transition %d", got)
+	}
+}
+
+type ownerTestStream struct {
+	grpc.ServerStream
+	ctx  context.Context
+	recv func() (*gatewayv1.TelemetryBatch, error)
+	ack  *gatewayv1.TelemetryAck
+}
+
+func (s *ownerTestStream) Context() context.Context                       { return s.ctx }
+func (s *ownerTestStream) Recv() (*gatewayv1.TelemetryBatch, error)       { return s.recv() }
+func (s *ownerTestStream) SendAndClose(ack *gatewayv1.TelemetryAck) error { s.ack = ack; return nil }
+
+func TestOwnerBoundSnapshotRejectsSupersededStreamsAndRedisFailure(t *testing.T) {
+	var rdb *redis.Client
+	if socket := os.Getenv("TENON_TEST_REDIS_SOCKET"); socket != "" {
+		rdb = redis.NewClient(&redis.Options{Network: "unix", Addr: socket})
+	} else if addr := os.Getenv("TENON_TEST_REDIS_ADDR"); addr != "" {
+		rdb = redis.NewClient(&redis.Options{Addr: addr})
+	} else {
+		mr := miniredis.RunT(t)
+		rdb = redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	}
+	defer rdb.Close()
+	ctx := context.Background()
+	node := "22222222-2222-2222-2222-222222222222"
+	old, newOwner := streamOwner{"gw-old", "epoch-old", "secret-old"}, streamOwner{"gw-new", "epoch-new", "secret-new"}
+	route := redisKeyRoutePrefix + node
+	setRoute := func(o streamOwner) {
+		t.Helper()
+		if err := rdb.HSet(ctx, route, "gateway_id", o.gatewayID, "conn_epoch", o.connEpoch, "owner_token", o.ownerToken).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setRoute(old)
+	pubsub := rdb.Subscribe(ctx, RedisChannelLivePrefix+node)
+	defer pubsub.Close()
+	if _, err := pubsub.Receive(ctx); err != nil {
+		t.Fatal(err)
+	}
+	current := old
+	resolved := 0
+	in := NewIngestor(Options{Redis: rdb, ResolveOwner: func(context.Context) (string, string, string, error) {
+		resolved++
+		return current.gatewayID, current.connEpoch, current.ownerToken, nil
+	}})
+	makeBatch := func(seq uint64, cpu float64) *gatewayv1.TelemetryBatch {
+		return &gatewayv1.TelemetryBatch{NodeUuid: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", BatchSeq: seq, SentAtMs: 1700000000000 + int64(seq), NodeUsages: []*gatewayv1.NodeUsageSample{{CpuUsage: cpu}}}
+	}
+	streamCtx := peer.NewContext(ctx, &peer.Peer{AuthInfo: pki.NodeAuthInfo{NodeUUID: node, ConnID: "old-conn"}})
+	reads := 0
+	stream := &ownerTestStream{ctx: streamCtx, recv: func() (*gatewayv1.TelemetryBatch, error) {
+		reads++
+		if reads == 1 {
+			return makeBatch(1, 11), nil
+		}
+		// Simulate cross-gateway takeover between batches of the same stream.
+		current = newOwner
+		setRoute(newOwner)
+		return makeBatch(2, 99), nil
+	}}
+	if err := in.PushTelemetry(stream); status.Code(err) != codes.FailedPrecondition || resolved != 1 || stream.ack != nil {
+		t.Fatalf("old stream err=%v resolver=%d ack=%v", err, resolved, stream.ack)
+	}
+	if in.pendingRows != 1 {
+		t.Fatalf("superseded stream history accepted: %d", in.pendingRows)
+	}
+	raw := rdb.Get(ctx, RedisKeyNodeUsagePrefix+node).Val()
+	if !strings.Contains(raw, `"cpu_usage":11`) || strings.Contains(raw, "secret-old") {
+		t.Fatalf("old stream overwrote snapshot: %s", raw)
+	}
+	proof := rdb.Get(ctx, RedisKeyNodeUsageGenerationPrefix+node).Val()
+	if !strings.Contains(proof, `"conn_epoch":"epoch-old"`) || !strings.Contains(proof, fmt.Sprintf("%x", sha256.Sum256([]byte(old.ownerToken)))) || strings.Contains(proof, "secret-old") {
+		t.Fatalf("bad proof: %s", proof)
+	}
+	var originalProof map[string]string
+	if err := json.Unmarshal([]byte(proof), &originalProof); err != nil || originalProof["snapshot_sha256"] != fmt.Sprintf("%x", sha256.Sum256([]byte(raw))) {
+		t.Fatalf("proof does not bind exact snapshot bytes: %s, err=%v", proof, err)
+	}
+	if err := rdb.Get(ctx, RedisKeyNodeUsagePrefix+"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").Err(); err != redis.Nil {
+		t.Fatalf("unverified UUID accepted: %v", err)
+	}
+	receiveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	msg, err := pubsub.ReceiveMessage(receiveCtx)
+	if err != nil || !strings.Contains(msg.Payload, `"redis_only":true`) || strings.Contains(msg.Payload, "secret-old") {
+		t.Fatalf("bad realtime envelope: %v %v", msg, err)
+	}
+	newCtx := context.WithValue(ctx, streamOwnerKey{}, newOwner)
+	if accepted, err := in.processBatch(newCtx, node, makeBatch(3, 33)); accepted != 1 || err != nil {
+		t.Fatalf("new owner rejected %d/%v", accepted, err)
+	}
+	oldCtx := context.WithValue(ctx, streamOwnerKey{}, old)
+	if accepted, err := in.processBatch(oldCtx, node, makeBatch(4, 88)); accepted != 0 || status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("stale owner accepted %d/%v", accepted, err)
+	}
+	if got := rdb.Get(ctx, RedisKeyNodeUsagePrefix+node).Val(); !strings.Contains(got, `"cpu_usage":33`) {
+		t.Fatalf("new snapshot clobbered: %s", got)
+	}
+	if got := rdb.Get(ctx, RedisKeyNodeUsageGenerationPrefix+node).Val(); !strings.Contains(got, `"conn_epoch":"epoch-new"`) {
+		t.Fatalf("new generation missing %s", got)
+	}
+	if a, b := rdb.PTTL(ctx, RedisKeyNodeUsagePrefix+node).Val(), rdb.PTTL(ctx, RedisKeyNodeUsageGenerationPrefix+node).Val(); a <= 0 || b <= 0 || a-b > time.Second || b-a > time.Second {
+		t.Fatalf("different expirations %s %s", a, b)
+	}
+	// During a rolling upgrade an old gateway can still overwrite only the
+	// legacy snapshot key. A current route proof must not vouch for those bytes.
+	freshRaw := rdb.Get(ctx, RedisKeyNodeUsagePrefix+node).Val()
+	freshProof := rdb.Get(ctx, RedisKeyNodeUsageGenerationPrefix+node).Val()
+	var boundProof map[string]string
+	if err := json.Unmarshal([]byte(freshProof), &boundProof); err != nil || boundProof["snapshot_sha256"] != fmt.Sprintf("%x", sha256.Sum256([]byte(freshRaw))) {
+		t.Fatalf("new snapshot not bound: %s err=%v", freshProof, err)
+	}
+	if err := rdb.Set(ctx, RedisKeyNodeUsagePrefix+node, `{"cpu_usage":98}`, nodeUsageRedisTTL).Err(); err != nil {
+		t.Fatal(err)
+	}
+	staleRaw := rdb.Get(ctx, RedisKeyNodeUsagePrefix+node).Val()
+	if got := rdb.Get(ctx, RedisKeyNodeUsageGenerationPrefix+node).Val(); got != freshProof {
+		t.Fatal("legacy write unexpectedly changed proof")
+	}
+	if boundProof["snapshot_sha256"] == fmt.Sprintf("%x", sha256.Sum256([]byte(staleRaw))) {
+		t.Fatal("current proof vouches for a legacy raw-key overwrite")
+	}
+	if err := rdb.Del(ctx, route).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if accepted, err := in.processBatch(newCtx, node, makeBatch(5, 77)); accepted != 0 || status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("missing route accepted %d/%v", accepted, err)
+	}
+	if err := rdb.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if accepted, err := in.processBatch(newCtx, node, makeBatch(6, 66)); accepted != 0 || status.Code(err) != codes.Unavailable {
+		t.Fatalf("Redis error accepted %d/%v", accepted, err)
+	}
+	if in.pendingRows != 2 {
+		t.Fatalf("stale or failed owner admitted history: %d", in.pendingRows)
+	}
+}
+
+func mixedHistoryBatch(seq uint64) *gatewayv1.TelemetryBatch {
+	return &gatewayv1.TelemetryBatch{
+		BatchSeq: seq, SentAtMs: 1700000000000 + int64(seq),
+		NodeUsages:           []*gatewayv1.NodeUsageSample{{CpuUsage: 25, MemoryTotal: 2000, MemoryUsed: 1000}},
+		CpuCores:             []*gatewayv1.CpuCoreSample{{CoreIndex: 0, Usage: 25}},
+		Networks:             []*gatewayv1.NetworkSample{{PortName: "_all", BytesSent: 500, BytesRecv: 600}},
+		Accelerators:         []*gatewayv1.AcceleratorSample{{AcceleratorId: "gpu-0", AcceleratorType: "GPU", Vendor: "nvidia", Name: "L40S", HasUsage: true, Usage: 77}},
+		AcceleratorProcesses: []*gatewayv1.AcceleratorProcessSample{{AcceleratorId: "gpu-0", Pid: 4321, ProcessStartTimeNs: 987654321, HasGpuMemUsedBytes: true, GpuMemUsedBytes: 4096}},
+		DiskHealths:          []*gatewayv1.DiskHealthSample{{DeviceFingerprint: "fp-nvme0", HasTemperatureC: true, TemperatureC: 39}},
+		PluginMetrics:        []*gatewayv1.PluginMetricSample{{PluginId: "demo", ProjectId: "p1", Stream: "metrics", EntityId: "e1", MetricName: "loss", Sequence: int64(seq), NumericValue: 0.5, Source: "agent"}},
+	}
+}
+
+func TestConfiguredFallbackDropsHistoryOnlyAndRecovers(t *testing.T) {
+	var rdb *redis.Client
+	if addr := os.Getenv("TENON_TEST_REDIS_ADDR"); addr != "" {
+		rdb = redis.NewClient(&redis.Options{Addr: addr})
+	} else {
+		mr := miniredis.RunT(t)
+		rdb = redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	}
+	defer rdb.Close()
+	ctx := context.Background()
+	node := "11111111-1111-1111-1111-111111111111"
+	if rdb.Exists(ctx, events.StreamTelemetryFallback, RedisKeyTDengineDegraded).Val() != 0 {
+		t.Fatal("test requires fresh isolated Redis")
+	}
+	calls := 0
+	var failed bool = true
+	var sql []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if failed {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 11, "desc": "Unable to establish connection"})
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		sql = append(sql, string(body))
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+	}))
+	defer srv.Close()
+	in := NewIngestor(Options{TDengineURL: srv.URL, Redis: rdb, Events: events.NewPublisher(rdb, "gw")})
+	flushBatch := func(target *Ingestor, seq uint64) {
+		t.Helper()
+		if accepted := target.ProcessBatch(ctx, node, mixedHistoryBatch(seq)); accepted != 7 {
+			t.Fatalf("admission %d", accepted)
+		}
+		if err := target.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if target.pendingRows != 0 || target.pendingBytes != 0 {
+			t.Fatal("history accounting not released")
+		}
+	}
+	flushBatch(in, 1)
+	if calls != 1 || rdb.Get(ctx, RedisKeyTDengineDegraded).Val() != "1" {
+		t.Fatal("connection failure not detected")
+	}
+	markers := func(expected int64, drop uint64) {
+		t.Helper()
+		items, err := rdb.XRange(ctx, events.StreamTelemetryFallback, "-", "+").Result()
+		if err != nil || int64(len(items)) != expected {
+			t.Fatalf("fallback count %d/%d err=%v", len(items), expected, err)
+		}
+		for _, item := range items {
+			if item.Values["table"] != "st_plugin_metric" || !strings.Contains(item.Values["payload"].(string), `"plugin_id":"demo"`) {
+				t.Fatalf("history or invalid plugin in stream %v", item.Values)
+			}
+		}
+		counts := in.HistoryDropCounts()
+		if len(counts) != 6 {
+			t.Fatalf("missing count families %v", counts)
+		}
+		for _, family := range historicalFamilies {
+			if counts[family] != drop {
+				t.Fatalf("count %s %d!=%d", family, counts[family], drop)
+			}
+		}
+	}
+	markers(1, 1)
+	flushBatch(in, 2)
+	if calls != 1 {
+		t.Fatal("degraded marker did not avoid TDengine")
+	}
+	markers(2, 2)
+	if got := rdb.Get(ctx, RedisKeyNodeUsagePrefix+node).Val(); !strings.Contains(got, `"cpu_usage":25`) {
+		t.Fatalf("realtime snapshot affected %s", got)
+	}
+	if err := rdb.Del(ctx, RedisKeyTDengineDegraded).Err(); err != nil {
+		t.Fatal(err)
+	}
+	failed = false
+	flushBatch(in, 3)
+	if calls <= 1 || len(sql) == 0 || !strings.Contains(sql[len(sql)-1], "INSERT INTO") {
+		t.Fatal("recovery did not resume TDengine")
+	}
+	markers(2, 2)
+	unconfigured := NewIngestor(Options{Redis: rdb, Events: events.NewPublisher(rdb, "gw")})
+	flushBatch(unconfigured, 4)
+	if len(unconfigured.HistoryDropCounts()) != 0 {
+		t.Fatal("unconfigured history discarded")
+	}
+	entries, err := rdb.XRange(ctx, events.StreamTelemetryFallback, "-", "+").Result()
+	if err != nil || len(entries) != 9 {
+		t.Fatalf("unconfigured fallback entries %d %v", len(entries), err)
+	}
+	tables := map[string]bool{}
+	for _, item := range entries[2:] {
+		tables[item.Values["table"].(string)] = true
+	}
+	if len(tables) != 7 {
+		t.Fatalf("unconfigured fallback missing tables %v", tables)
+	}
+}
+
+func TestConfiguredFallbackPartialCommitCountsOnlyUnwrittenHistory(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		code := 0
+		if calls > 1 {
+			code = 11
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": code, "desc": "Unable to establish connection"})
+	}))
+	defer srv.Close()
+	in := NewIngestor(Options{TDengineURL: srv.URL, Redis: rdb, Events: events.NewPublisher(rdb, "gw")})
+	in.initialized = true
+	rows := make([]tdRow, maxSQLChunkRows+2)
+	for i := 0; i < maxSQLChunkRows; i++ {
+		rows[i] = tdRow{table: "st_node_usage", nodeUUID: "node", sqlPart: "sample", fallback: i}
+	}
+	rows[maxSQLChunkRows] = tdRow{table: "st_node_cpu_core", nodeUUID: "node", sqlPart: "sample", fallback: 1}
+	rows[maxSQLChunkRows+1] = tdRow{table: "st_plugin_metric", nodeUUID: "node", sqlPart: "sample", fallback: 2}
+	ctx := context.Background()
+	if !in.enqueueRows(rows) || in.Flush(ctx) != nil {
+		t.Fatal("failure processing partial")
+	}
+	counts := in.HistoryDropCounts()
+	if len(counts) != 1 || counts["cpu_core"] != 1 || calls != 2 {
+		t.Fatalf("partial write counted committed data: %v calls %d", counts, calls)
+	}
+	items := rdb.XRange(ctx, events.StreamTelemetryFallback, "-", "+").Val()
+	if len(items) != 1 || items[0].Values["table"] != "st_plugin_metric" || !strings.Contains(items[0].Values["payload"].(string), `"rows":[2]`) {
+		t.Fatalf("wrong fallback: %v", items)
+	}
+	if in.pendingRows != 0 || in.pendingBytes != 0 {
+		t.Fatal("budget not released")
+	}
+}
+
+func TestConfiguredFallbackRetriesPluginButNotDisposableHistory(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+	ctx := context.Background()
+	if err := rdb.Set(ctx, RedisKeyTDengineDegraded, "1", time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	in := NewIngestor(Options{TDengineURL: "http://configured.invalid", Redis: rdb})
+	if accepted := in.ProcessBatch(ctx, "11111111-1111-1111-1111-111111111111", mixedHistoryBatch(1)); accepted != 7 {
+		t.Fatalf("bad admission: %d", accepted)
+	}
+	for i := 0; i < 2; i++ {
+		if err := in.Flush(ctx); err == nil {
+			t.Fatal("plugin fallback error was hidden")
+		}
+		if in.pendingRows != 1 || len(in.buffer) != 1 || in.buffer[0].table != "st_plugin_metric" || in.buffer[0].retries != i+1 {
+			t.Fatalf("wrong retry: %v", in.buffer)
+		}
+	}
+	for family, count := range in.HistoryDropCounts() {
+		if count != 1 {
+			t.Fatalf("history retry duplicated counter %s=%d", family, count)
+		}
+	}
+	in.opts.Events = events.NewPublisher(rdb, "gw")
+	if err := in.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	items := rdb.XRange(ctx, events.StreamTelemetryFallback, "-", "+").Val()
+	if len(items) != 1 || items[0].Values["table"] != "st_plugin_metric" || in.pendingRows != 0 || in.pendingBytes != 0 {
+		t.Fatalf("plugin fallback not recovered %v", items)
 	}
 }
