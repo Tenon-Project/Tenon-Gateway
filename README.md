@@ -75,9 +75,9 @@ pkg/tenonproto/      生成的 protobuf 类型
 
 ## 相关仓库
 
-- Panel / Web：[Tenon](https://github.com/skyfsj/Tenon)
-- 节点客户端：[Tenon-Node](https://github.com/skyfsj/Tenon-Node)
-- 前端：[Tenon-UI](https://github.com/skyfsj/Tenon-UI)
+- Panel / Web：[Tenon](https://github.com/Tenon-Project/Tenon)
+- 节点客户端：[Tenon-Node](https://github.com/Tenon-Project/Tenon-Node)
+- 前端：[Tenon-UI](https://github.com/Tenon-Project/Tenon-UI)
 
 ## 许可证
 
